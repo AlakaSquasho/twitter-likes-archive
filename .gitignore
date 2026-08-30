@@ -1,0 +1,7 @@
+.env
+media/
+archive.db*
+backfill_errors.log
+__pycache__/
+*.pyc
+.venv/
