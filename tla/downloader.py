@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,8 +13,14 @@ import httpx
 
 from .config import HTTP_TIMEOUT
 
+logger = logging.getLogger("tla.downloader")
+
 CHUNK = 64 * 1024
 MAX_ATTEMPTS = 3
+# 单次下载尝试的硬性上限。httpx 的 read timeout 只限制“两次读到数据之间”的
+# 间隔，服务器若持续慢速滴数据就会无限续期、永不超时；这里给整次尝试加硬
+# 超时，避免一个卡住的连接把归档（以及 bot 的全局锁）永久占住。
+ATTEMPT_TIMEOUT = 120.0
 
 
 class DownloadFailed(Exception):
@@ -96,13 +103,18 @@ async def download_media(
     try:
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                digest, size = await _attempt(client, url, tmp_path)
+                digest, size = await asyncio.wait_for(
+                    _attempt(client, url, tmp_path), timeout=ATTEMPT_TIMEOUT)
                 break
+            except asyncio.TimeoutError:
+                err = DownloadFailed(f"超过 {ATTEMPT_TIMEOUT:.0f}s 未下完（连接卡住）")
             except (httpx.TransportError, httpx.HTTPStatusError, DownloadFailed) as e:
-                if attempt == MAX_ATTEMPTS:
-                    raise DownloadFailed(f"{type(e).__name__}: {e}") from e
-                await asyncio.sleep(delay)
-                delay *= 2
+                err = DownloadFailed(f"{type(e).__name__}: {e}")
+            if attempt == MAX_ATTEMPTS:
+                raise err
+            logger.warning("下载 %s 失败（%s），%.1fs 后重试", filename, err, delay)
+            await asyncio.sleep(delay)
+            delay *= 2
         else:
             raise DownloadFailed("unreachable")
         os.replace(tmp_path, final)

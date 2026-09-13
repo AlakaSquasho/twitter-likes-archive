@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
+import time
 from pathlib import Path
 
 from telegram import Update
 from telegram.constants import MessageEntityType
-from telegram.error import InvalidToken, TelegramError
+from telegram.error import Conflict, InvalidToken, TelegramError
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -44,6 +46,12 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("bot")
+
+# 单条推文的兜底上限：下层网络调用各自已有硬超时（见 tla/fxtwitter.py /
+# tla/downloader.py），这里再加一层整体上限，保证一条消息不会长时间占着锁
+ARCHIVE_TIMEOUT = 600.0
+# 等待归档锁的上限：上一条还在处理时不无限等，超时直接告诉用户稍后重发
+LOCK_WAIT = 60.0
 
 # 归档失败 detail 中出现这些字样视为网络层故障（触发客户端重建 + 友好提示）
 _NETWORK_MARKERS = (
@@ -103,7 +111,8 @@ async def _reset_client(app: Application) -> None:
     app.bot_data["client"] = make_client()
     if old:
         try:
-            await old.aclose()
+            # 关闭旧池可能因残留连接而阻塞；加超时，避免它在锁内把归档挂住
+            await asyncio.wait_for(old.aclose(), timeout=10)
         except Exception:
             pass
 
@@ -179,35 +188,65 @@ def _make_handler(lock: asyncio.Lock):
             logger.error("占位回复发送失败: %s", e)
             pending = None
 
-        conn = context.application.bot_data["conn"]
+        app = context.application
+        conn = app.bot_data["conn"]
         results: list[ArchiveResult] = []
+        t_start = time.monotonic()
         try:
-            async with lock:  # 全局限速：同一时刻只处理一条
+            if lock.locked():
+                logger.warning("已有归档在处理，本消息排队等待（chat=%s user=%s）", chat_id, uid)
+            # 全局串行：同一时刻只处理一条；等待有上限，避免互相无限期挂住
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=LOCK_WAIT)
+            except asyncio.TimeoutError:
+                logger.warning("等待归档锁超过 %.0fs 未获得，放弃本次（chat=%s user=%s）",
+                               LOCK_WAIT, chat_id, uid)
+                await _send_or_edit(pending, message,
+                                    "⏳ 上一条还在处理中，本条已放弃；稍后重发即可")
+                return
+            try:
                 for i, tid in enumerate(ids):
+                    t0 = time.monotonic()
                     try:
-                        r = await archive_tweet(context.application.bot_data["client"],
-                                                conn, tid)
+                        r = await asyncio.wait_for(
+                            archive_tweet(app.bot_data["client"], conn, tid),
+                            timeout=ARCHIVE_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        r = ArchiveResult(
+                            tweet_id=tid, status="failed",
+                            detail=f"归档超过 {ARCHIVE_TIMEOUT:.0f}s 未完成，已终止（疑似卡死）",
+                        )
+                        logger.error("归档 %s 超过 %.0fs 未完成，强制终止并释放锁"
+                                     "（chat=%s user=%s）",
+                                     tid, ARCHIVE_TIMEOUT, chat_id, uid)
                     except Exception as e:
                         r = ArchiveResult(tweet_id=tid, status="failed",
                                           detail=f"{type(e).__name__}: {e}")
                         logger.exception("归档 %s 发生意外异常", tid)
                     results.append(r)
+                    elapsed = time.monotonic() - t0
                     if r.status == "failed" and _looks_network_failure(r.detail):
                         logger.warning("检测到网络故障，重建 httpx 客户端: %s", r.detail)
-                        await _reset_client(context.application)
+                        await _reset_client(app)
                     if r.status in ("ok", "no_media", "already", "already_deleted"):
-                        logger.info("归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d%s",
+                        logger.info("归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
                                     tid, r.status, r.photos, r.videos,
-                                    len(r.duplicates), r.new_files,
+                                    len(r.duplicates), r.new_files, elapsed,
                                     f" {r.detail}" if r.detail else "")
                     else:
-                        logger.warning("归档 %s -> %s%s", tid, r.status,
+                        logger.warning("归档 %s -> %s 耗时%.1fs%s", tid, r.status, elapsed,
                                        f" {r.detail}" if r.detail else "")
+                    if elapsed > 30:
+                        logger.warning("归档 %s 耗时 %.0fs，明显偏慢（网络或磁盘？）", tid, elapsed)
                     if not r.done_before and i < len(ids) - 1:
                         await asyncio.sleep(2)
+            finally:
+                lock.release()
 
             final = "\n———\n".join(_format_result(r) for r in results)
-            logger.info("回复（chat=%s）: %r", chat_id, final[:300])
+            logger.info("回复（chat=%s）整条耗时%.1fs: %r", chat_id,
+                        time.monotonic() - t_start, final[:300])
             await _send_or_edit(pending, message, final)
         except Exception as e:
             logger.exception("处理消息流程出错（chat=%s user=%s）", chat_id, uid)
@@ -256,7 +295,20 @@ def _make_unarchive_handler(lock: asyncio.Lock):
 
         conn = context.application.bot_data["conn"]
         results: list[UnarchiveResult] = []
-        async with lock:
+        if lock.locked():
+            logger.warning("已有归档在处理，/unarchive 排队等待（chat=%s user=%s）", chat_id, uid)
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=LOCK_WAIT)
+        except asyncio.TimeoutError:
+            logger.warning("等待归档锁超过 %.0fs 未获得，放弃本次 /unarchive（chat=%s）",
+                           LOCK_WAIT, chat_id)
+            try:
+                await message.reply_text("⏳ 正在处理其他归档，本条已放弃；稍后重试",
+                                         do_quote=True)
+            except TelegramError:
+                pass
+            return
+        try:
             for tid in ids:
                 try:
                     r = unarchive_tweet(conn, tid)
@@ -267,6 +319,8 @@ def _make_unarchive_handler(lock: asyncio.Lock):
                 results.append(r)
                 logger.info("移除 %s -> %s 文件=%d%s", tid, r.status, r.media_files,
                             f" {r.detail}" if r.detail else "")
+        finally:
+            lock.release()
 
         final = "\n———\n".join(_format_unarchive(r) for r in results)
         try:
@@ -321,6 +375,8 @@ def main() -> int:
         .token(BOT_TOKEN)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
+        # 并发处理更新：单条归档偏慢时后续消息仍能收到“处理中”占位，避免整 bot 看着像死了
+        .concurrent_updates(4)
         .build()
     )
     app.bot_data["conn"] = db.connect(DB_PATH)
@@ -343,11 +399,16 @@ def main() -> int:
     app.add_handler(CommandHandler(
         ["unarchive", "u"], _make_unarchive_handler(lock), filters=user_filter,
     ))
+    logger.info("bot 进程启动 pid=%d（python %s）", os.getpid(), sys.version.split()[0])
     print("启动中…（Telegram 断线会自动重连；Ctrl+C 退出）")
     try:
         app.run_polling(allowed_updates=["message"])
     except InvalidToken:
         print("BOT_TOKEN 无效：请核对 .env 中的 token")
+        return 1
+    except Conflict as e:
+        print(f"该 token 正被另一个 bot 实例占用（Telegram 409）。"
+              f"请先结束旧进程再启动: {e}")
         return 1
     except TelegramError as e:
         print(f"启动失败（无法访问 Telegram？检查网络后重启即可）: {e}")

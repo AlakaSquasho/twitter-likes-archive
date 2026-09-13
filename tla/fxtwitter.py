@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 
 import httpx
 
 from .config import HTTP_TIMEOUT, USER_AGENT
+
+logger = logging.getLogger("tla.fxtwitter")
 
 API_BASE = "https://api.fxtwitter.com/status"
 
@@ -104,6 +107,11 @@ def parse_response(tweet_id: str, data: dict) -> TweetInfo:
 
 
 RETRY_ATTEMPTS = 3
+# 单次请求的硬性上限。httpx 的 timeout 只覆盖连接/读写各阶段，且是“两次收到
+# 数据之间的间隔”——DNS 解析在独立线程里进行、完全不受其约束。解析卡住或
+# 服务器持续慢速送数据时，await 可以永不返回且不抛异常，表现就是 bot 进程
+# 与事件循环都正常、却对消息毫无反应。故对整个请求再加一层硬超时。
+FETCH_TIMEOUT = 20.0
 
 
 async def fetch_tweet(client: httpx.AsyncClient, tweet_id: str) -> TweetInfo:
@@ -112,7 +120,13 @@ async def fetch_tweet(client: httpx.AsyncClient, tweet_id: str) -> TweetInfo:
     last_err: Exception = FetchFailed("unreachable")
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         try:
-            resp = await client.get(f"{API_BASE}/{tweet_id}")
+            try:
+                resp = await asyncio.wait_for(
+                    client.get(f"{API_BASE}/{tweet_id}"), timeout=FETCH_TIMEOUT)
+            except asyncio.TimeoutError as e:
+                raise FetchFailed(
+                    f"请求超过 {FETCH_TIMEOUT:.0f}s 未返回（DNS 未解析或连接无响应）"
+                ) from e
             try:
                 data = resp.json()
             except ValueError as e:
@@ -126,6 +140,7 @@ async def fetch_tweet(client: httpx.AsyncClient, tweet_id: str) -> TweetInfo:
         except httpx.HTTPError as e:
             last_err = FetchFailed(f"{type(e).__name__}: {e}")
         if attempt < RETRY_ATTEMPTS:
+            logger.warning("抓取 %s 失败（%s），%.1fs 后重试", tweet_id, last_err, delay)
             await asyncio.sleep(delay)
             delay *= 2
     raise last_err
