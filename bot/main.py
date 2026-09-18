@@ -11,8 +11,11 @@ Telegram 轮询断线由框架自动重连；FxTwitter 请求与媒体下载均�
 from __future__ import annotations
 
 import asyncio
+import faulthandler
+import io
 import logging
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -27,6 +30,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -52,6 +56,12 @@ logger = logging.getLogger("bot")
 ARCHIVE_TIMEOUT = 600.0
 # 等待归档锁的上限：上一条还在处理时不无限等，超时直接告诉用户稍后重发
 LOCK_WAIT = 60.0
+
+# polling 异常退出后的重启策略。没有这层包裹时，run_polling 一抛异常进程就结束，
+# 而 nohup 启动的进程没有任何东西会把它拉起来——表现就是 bot 静默消失、日志无报错
+MAX_RESTARTS = 10
+BASE_RESTART_DELAY = 15.0
+MAX_RESTART_DELAY = 300.0
 
 # 归档失败 detail 中出现这些字样视为网络层故障（触发客户端重建 + 友好提示）
 _NETWORK_MARKERS = (
@@ -341,8 +351,28 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
             pass
 
 
+def _dump_pending_tasks() -> None:
+    """把当前所有未完成的 asyncio 任务的调用栈写进日志。
+
+    由 SIGUSR1 触发：怀疑卡住时执行 kill -USR1 <pid>，日志里就能看到卡在
+    哪一行。平时零开销、不产生任何日志——刻意不用周期性心跳，那既盖不住
+    「循环正常但没人处理消息」这类故障，又会迅速膨胀日志。
+    """
+    tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    logger.warning("收到 SIGUSR1：当前有 %d 个未完成任务，栈如下", len(tasks))
+    for t in tasks:
+        buf = io.StringIO()
+        t.print_stack(file=buf)
+        logger.warning("任务 %s:\n%s", t.get_name(), buf.getvalue())
+
+
 async def _post_init(app: Application) -> None:
     app.bot_data["client"] = make_client()
+    try:
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGUSR1, _dump_pending_tasks)
+    except (NotImplementedError, RuntimeError) as e:
+        logger.warning("无法注册 SIGUSR1 诊断信号（按需排查将不可用）: %s", e)
     me = await app.bot.get_me()
     n = len(ALLOWED_USER_IDS) + len(ALLOWED_USERNAMES)
     print(f"bot 已启动: @{me.username}（允许 {n} 个用户）")
@@ -357,26 +387,50 @@ async def _post_shutdown(app: Application) -> None:
         conn.close()
 
 
-def main() -> int:
-    # print 走 stdout，重定向到文件/管道时是块缓冲，启动日志会攒到进程退出
-    # 才输出，与 logging 的实时日志错序（看起来像“关闭后才启动”）；改为行缓冲
-    sys.stdout.reconfigure(line_buffering=True)
+def _build_request() -> HTTPXRequest:
+    """bot API 请求（发消息/编辑回复等）的 HTTP 客户端配置。
 
-    if not BOT_TOKEN:
-        print("未配置 BOT_TOKEN：请复制 .env.example 为 .env 并填入 BotFather 给的 token")
-        return 1
-    if not ALLOWED_USER_IDS and not ALLOWED_USERNAMES:
-        print("未配置 ALLOWED_USERS：请在 .env 填入允许使用 bot 的用户"
-              "（向 @userinfobot 发消息可查自己的数字 ID），避免 bot 被陌生人滥用")
-        return 1
+    PTB 默认连接/读写超时各 5s、取连接池超时 1s，网络抖动时过于激进，
+    容易把可恢复的慢当成故障；这里参照长期稳定运行的同类 bot 放宽。
+    """
+    return HTTPXRequest(
+        connection_pool_size=30,
+        connect_timeout=45.0,
+        read_timeout=45.0,
+        write_timeout=45.0,
+        pool_timeout=20.0,
+        http_version="1.1",
+    )
 
+
+def _build_get_updates_request() -> HTTPXRequest:
+    """get_updates 是长轮询：单独一套连接池 + 更长的读超时。
+
+    与普通请求共用一套池时，挂着的长轮询会占住连接、拖慢回复发送。
+    """
+    return HTTPXRequest(
+        connection_pool_size=20,
+        connect_timeout=45.0,
+        read_timeout=90.0,
+        write_timeout=45.0,
+        pool_timeout=20.0,
+        http_version="1.1",
+    )
+
+
+def _build_application() -> Application:
+    """构造一个全新的 Application（含 DB 连接与 handler 绑定）。"""
     app = (
         Application.builder()
         .token(BOT_TOKEN)
+        .request(_build_request())
+        .get_updates_request(_build_get_updates_request())
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
-        # 并发处理更新：单条归档偏慢时后续消息仍能收到“处理中”占位，避免整 bot 看着像死了
-        .concurrent_updates(4)
+        # 刻意不开 concurrent_updates：PTB 的并发处理器按信号量限流，handler 一旦
+        # 成批卡在归档锁上，信号量耗尽会让整条更新分发链路停摆——轮询照常、事件
+        # 循环照常、零日志，但 bot 对消息完全无反应。串行处理没有这条路径，也与
+        # 长期稳定运行的同类 bot 一致。
         .build()
     )
     app.bot_data["conn"] = db.connect(DB_PATH)
@@ -399,21 +453,71 @@ def main() -> int:
     app.add_handler(CommandHandler(
         ["unarchive", "u"], _make_unarchive_handler(lock), filters=user_filter,
     ))
-    logger.info("bot 进程启动 pid=%d（python %s）", os.getpid(), sys.version.split()[0])
+    return app
+
+
+def _run_with_restart() -> int:
+    """跑 polling；异常退出就重建 Application 并退避重试。
+
+    run_polling 正常返回 = 收到停止信号后的优雅退出，直接结束；抛异常则说明
+    polling 崩了，此时若没有本层包裹，进程会直接结束，而 nohup 起的进程没人
+    会拉起来——这正是「bot 静默消失、日志无报错」的成因。
+    """
+    restarts = 0
+    while True:
+        app = _build_application()
+        logger.info("bot 进程启动 pid=%d（python %s）%s", os.getpid(),
+                    sys.version.split()[0],
+                    f"，第 {restarts} 次重启" if restarts else "")
+        try:
+            app.run_polling(allowed_updates=["message"])
+            logger.info("polling 已优雅停止，进程退出")
+            return 0
+        except InvalidToken:
+            print("BOT_TOKEN 无效：请核对 .env 中的 token")
+            return 1
+        except (KeyboardInterrupt, SystemExit):
+            logger.info("收到退出信号，进程退出")
+            return 0
+        except Conflict as e:
+            restarts += 1
+            logger.error("该 token 被另一个实例占用（Telegram 409），稍后重试: %s", e)
+            if restarts >= MAX_RESTARTS:
+                print("连续多次 409：请确认只有一个 bot 实例在运行")
+                return 1
+        except Exception as e:
+            restarts += 1
+            logger.error("polling 异常退出（已重启 %d 次）: %s: %s",
+                         restarts, type(e).__name__, e, exc_info=True)
+            if restarts >= MAX_RESTARTS:
+                logger.error("已达最大重启次数 %d，放弃并退出", MAX_RESTARTS)
+                return 1
+        delay = min(BASE_RESTART_DELAY * 2 ** (restarts - 1), MAX_RESTART_DELAY)
+        logger.info("%.0fs 后重建 Application 重试…", delay)
+        time.sleep(delay)
+
+
+def main() -> int:
+    # print 走 stdout，重定向到文件/管道时是块缓冲，启动日志会攒到进程退出
+    # 才输出，与 logging 的实时日志错序（看起来像“关闭后才启动”）；改为行缓冲。
+    # stderr 同理：日志实际走 stderr，块缓冲会让「出错了却没日志」成为假象
+    sys.stdout.reconfigure(line_buffering=True)
+    sys.stderr.reconfigure(line_buffering=True)
+
+    # 段错误/abort 这类致命信号会直接杀掉进程，Python 侧什么都不会留下；
+    # faulthandler 把当时的 C/Python 栈写进 stderr，让这类崩溃也有痕迹
+    faulthandler.enable()
+
+    if not BOT_TOKEN:
+        print("未配置 BOT_TOKEN：请复制 .env.example 为 .env 并填入 BotFather 给的 token")
+        return 1
+    if not ALLOWED_USER_IDS and not ALLOWED_USERNAMES:
+        print("未配置 ALLOWED_USERS：请在 .env 填入允许使用 bot 的用户"
+              "（向 @userinfobot 发消息可查自己的数字 ID），避免 bot 被陌生人滥用")
+        return 1
+
     print("启动中…（Telegram 断线会自动重连；Ctrl+C 退出）")
-    try:
-        app.run_polling(allowed_updates=["message"])
-    except InvalidToken:
-        print("BOT_TOKEN 无效：请核对 .env 中的 token")
-        return 1
-    except Conflict as e:
-        print(f"该 token 正被另一个 bot 实例占用（Telegram 409）。"
-              f"请先结束旧进程再启动: {e}")
-        return 1
-    except TelegramError as e:
-        print(f"启动失败（无法访问 Telegram？检查网络后重启即可）: {e}")
-        return 1
-    return 0
+    return _run_with_restart()
 
 
 if __name__ == "__main__":
