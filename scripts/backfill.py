@@ -3,7 +3,8 @@
 用法:
     python -m scripts.backfill [输入文件] [--limit N] [--delay 秒]
 
-输入文件默认 likes.txt，每行一条推文链接。重复运行安全（已归档自动跳过）。
+输入文件默认 likes.txt，每行一条帖子链接（twitter/x、bsky.app、e621.net）。
+重复运行安全（已归档自动跳过）。
 """
 
 from __future__ import annotations
@@ -16,38 +17,39 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tla import db  # noqa: E402
-from tla.archiver import archive_tweet, dedupe_ids, extract_all_ids  # noqa: E402
+from tla.archiver import archive_post  # noqa: E402
 from tla.config import DB_PATH, DELAY_SECONDS  # noqa: E402
-from tla.fxtwitter import extract_tweet_id, make_client  # noqa: E402
+from tla.http import make_client  # noqa: E402
+from tla.sources import PostRef, dedupe_refs, extract_one, extract_refs  # noqa: E402
 
 
-def load_ids(path: Path) -> list[str]:
-    ids: list[str] = []
+def load_refs(path: Path) -> list[PostRef]:
+    refs: list[PostRef] = []
     skipped = 0
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        found = extract_all_ids(line)
+        found = extract_refs(line)
         if not found:
             # 整行就是一个裸推文 ID 的情况
-            single = extract_tweet_id(line)
-            found = [single] if single else []
+            one = extract_one(line)
+            found = [one] if one else []
         if found:
-            ids.extend(found)
+            refs.extend(found)
         else:
             skipped += 1
             print(f"[跳过] 无法解析: {line}")
     if skipped:
-        print(f"共 {skipped} 行无法解析为推文链接")
-    return dedupe_ids(ids)
+        print(f"共 {skipped} 行无法解析为支持的帖子链接")
+    return dedupe_refs(refs)
 
 
 async def run(input_path: Path, limit: int | None, delay: float) -> int:
-    ids = load_ids(input_path)
+    refs = load_refs(input_path)
     if limit:
-        ids = ids[:limit]
-    total = len(ids)
+        refs = refs[:limit]
+    total = len(refs)
     print(f"待处理 {total} 条（去重后）")
 
     conn = db.connect(DB_PATH)
@@ -56,13 +58,13 @@ async def run(input_path: Path, limit: int | None, delay: float) -> int:
     errors: list[str] = []
 
     async with make_client() as client:
-        for i, tid in enumerate(ids, 1):
+        for i, ref in enumerate(refs, 1):
             try:
-                r = await archive_tweet(client, conn, tid)
+                r = await archive_post(client, conn, ref)
             except Exception as e:  # 防御：单条意外异常不中断整批
                 counts["failed"] += 1
-                errors.append(f"{tid}\texception\t{type(e).__name__}: {e}")
-                print(f"[{i}/{total}] {tid} 意外异常: {e}")
+                errors.append(f"{ref.key}\texception\t{type(e).__name__}: {e}")
+                print(f"[{i}/{total}] {ref.key} 意外异常: {e}")
                 continue
 
             if r.status in ("already", "already_deleted"):
@@ -70,15 +72,15 @@ async def run(input_path: Path, limit: int | None, delay: float) -> int:
             elif r.status in counts:
                 counts[r.status] += 1
             if r.status == "failed":
-                errors.append(f"{tid}\tfailed\t{r.detail}")
+                errors.append(f"{ref.key}\tfailed\t{r.detail}")
             if r.status == "deleted":
-                errors.append(f"{tid}\tdeleted\t{r.detail}")
+                errors.append(f"{ref.key}\tdeleted\t{r.detail}")
 
             flag = {"ok": "✓", "no_media": "-", "deleted": "✗",
                     "failed": "!", "already": "=", "already_deleted": "="}.get(r.status, "?")
             extra = f" 图{r.photos}+视频{r.videos}" if r.status == "ok" else ""
             dup_note = f" [重复×{len(r.duplicates)}]" if r.duplicates else ""
-            print(f"[{i}/{total}] {flag} {tid}{extra}{dup_note}"
+            print(f"[{i}/{total}] {flag} {ref.key}{extra}{dup_note}"
                   + (f" ({r.detail})" if r.status == "failed" and r.detail else ""))
 
             # 已跳过的没发请求，不需要等待；实际发起抓取的才限速
@@ -101,7 +103,7 @@ def main() -> int:
     # 重定向时 stdout 为块缓冲，进度会攒到退出才输出；改为行缓冲实时可见
     sys.stdout.reconfigure(line_buffering=True)
 
-    ap = argparse.ArgumentParser(description="Twitter likes 媒体批量归档")
+    ap = argparse.ArgumentParser(description="帖子媒体批量归档")
     ap.add_argument("input", nargs="?", default="likes.txt",
                     help="链接列表文件（默认 likes.txt）")
     ap.add_argument("--limit", type=int, default=None,

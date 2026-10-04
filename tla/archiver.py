@@ -1,34 +1,36 @@
-"""归档编排：链接 → API → 下载 → 入库。backfill 与 bot 共用此入口。"""
+"""归档编排：来源链接/引用 → API → 下载 → 入库。backfill 与 bot 共用此入口。"""
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
-from . import db
+from . import db, sources
 from .config import MEDIA_DIR, MEDIA_FILES_PER_DIR
-from .downloader import DownloadFailed, allocate_bucket, download_media
-from .fxtwitter import FetchFailed, MediaItem, TweetDeleted, extract_tweet_id, fetch_tweet
+from .downloader import (
+    DownloadFailed,
+    allocate_bucket,
+    download_hls,
+    download_media,
+)
+from .models import FetchFailed, MediaItem, PostDeleted, PostRef
 
 # 这些状态视为"已完成"，重跑直接跳过（幂等）
 _DONE_STATUSES = {"ok", "no_media", "deleted"}
-
-_STATUS_RE = re.compile(r"(?:twitter|x)\.com/(?:[^\s/?#]+/)*status/(\d{1,25})")
 
 
 @dataclass
 class DuplicateHit:
     sha256: str
     other_canonical_url: str | None
-    other_tweet_id: str
+    other_key: str
 
 
 @dataclass
 class ArchiveResult:
-    tweet_id: str
+    key: str
     status: str  # ok | no_media | deleted | failed | already | already_deleted
     canonical_url: str | None = None
     photos: int = 0
@@ -42,56 +44,58 @@ class ArchiveResult:
         return self.status.startswith("already")
 
 
-async def archive_tweet(
+async def archive_post(
     client: httpx.AsyncClient,
     conn,
-    raw_input: str,
+    target: PostRef | str,
     *,
     media_dir: Path = MEDIA_DIR,
 ) -> ArchiveResult:
-    tweet_id = extract_tweet_id(raw_input)
-    if not tweet_id:
-        return ArchiveResult(tweet_id="", status="failed",
-                             detail=f"无法从输入中解析推文 ID: {raw_input!r}")
+    """归档一条帖子。target 可以是 PostRef，也可以是一段含链接的文本。"""
+    if isinstance(target, str):
+        ref = sources.extract_one(target)
+        if ref is None:
+            return ArchiveResult(
+                key="", status="failed",
+                detail=f"无法从输入中解析出支持的帖子链接: {target!r}")
+    else:
+        ref = target
 
-    source_url = f"https://x.com/i/web/status/{tweet_id}"
-
-    prev = db.get_processed(conn, tweet_id)
+    prev = db.get_processed(conn, ref.key)
     if prev and prev["status"] in _DONE_STATUSES:
         st = ("already_deleted" if prev["status"] == "deleted"
               else "already")
         return ArchiveResult(
-            tweet_id=tweet_id, status=st, canonical_url=prev["canonical_url"],
+            key=ref.key, status=st, canonical_url=prev["canonical_url"],
             detail="已归档，跳过",
         )
 
     try:
-        info = await fetch_tweet(client, tweet_id)
-    except TweetDeleted as e:
-        db.mark_status(conn, tweet_id=tweet_id, source_url=source_url,
+        info = await sources.fetch(client, ref)
+    except PostDeleted as e:
+        db.mark_status(conn, key=ref.key, source_url=ref.url,
                        status="deleted", detail=str(e))
-        return ArchiveResult(tweet_id=tweet_id, status="deleted", detail=str(e))
+        return ArchiveResult(key=ref.key, status="deleted", detail=str(e))
     except FetchFailed as e:
-        db.mark_status(conn, tweet_id=tweet_id, source_url=source_url,
+        db.mark_status(conn, key=ref.key, source_url=ref.url,
                        status="failed", detail=str(e))
-        return ArchiveResult(tweet_id=tweet_id, status="failed", detail=str(e))
+        return ArchiveResult(key=ref.key, status="failed", detail=str(e))
     except httpx.HTTPError as e:
         detail = f"{type(e).__name__}: {e}"
-        db.mark_status(conn, tweet_id=tweet_id, source_url=source_url,
+        db.mark_status(conn, key=ref.key, source_url=ref.url,
                        status="failed", detail=detail)
-        return ArchiveResult(tweet_id=tweet_id, status="failed", detail=detail)
+        return ArchiveResult(key=ref.key, status="failed", detail=detail)
 
     if not info.media:
-        db.mark_status(conn, tweet_id=tweet_id, source_url=source_url,
-                       status="no_media")
-        return ArchiveResult(tweet_id=tweet_id, status="no_media",
+        db.mark_status(conn, key=ref.key, source_url=ref.url, status="no_media")
+        return ArchiveResult(key=ref.key, status="no_media",
                              canonical_url=info.canonical_url)
 
     # 上次可能因部分媒体下载失败而中断，已落盘的条目直接复用，避免重复文件
     cached_items = {
         row["media_index"]: row
         for row in conn.execute(
-            "SELECT * FROM link_to_hashes WHERE tweet_id = ?", (tweet_id,)
+            "SELECT * FROM link_to_hashes WHERE tweet_id = ?", (ref.key,)
         )
     }
 
@@ -115,20 +119,22 @@ async def archive_tweet(
         if cached is not None:
             digest, rel_path = cached["sha256"], cached["file_path"]
         else:
-            stem = tweet_id if total == 1 else f"{tweet_id}_{m.index + 1}"
+            stem = ref.stem if total == 1 else f"{ref.stem}_{m.index + 1}"
             try:
-                dl = await download_media(client, m.url, dest_dir, stem + m.ext)
+                if m.hls:
+                    dl = await download_hls(client, m.url, dest_dir, stem)
+                else:
+                    dl = await download_media(client, m.url, dest_dir, stem + m.ext)
             except DownloadFailed as e:
                 # 单个媒体失败：已下载的不浪费，记录 failed 以便重跑补齐
                 if items:
-                    db.save_archive(conn, tweet_id=tweet_id,
-                                    source_url=source_url,
+                    db.save_archive(conn, key=ref.key, source_url=ref.url,
                                     canonical_url=info.canonical_url,
                                     items=items)
-                db.mark_status(conn, tweet_id=tweet_id, source_url=source_url,
+                db.mark_status(conn, key=ref.key, source_url=ref.url,
                                status="failed", detail=f"media[{m.index}] {e}")
                 return ArchiveResult(
-                    tweet_id=tweet_id, status="failed",
+                    key=ref.key, status="failed",
                     canonical_url=info.canonical_url,
                     photos=photos, videos=videos, new_files=new_files,
                     detail=f"媒体 {m.index} 下载失败: {e}",
@@ -147,55 +153,45 @@ async def archive_tweet(
             photos += 1
         else:
             videos += 1
-        for row in db.lookup_hash_sources(conn, digest, tweet_id):
+        for row in db.lookup_hash_sources(conn, digest, ref.key):
             duplicates.append(DuplicateHit(
                 sha256=digest,
                 other_canonical_url=row["canonical_url"],
-                other_tweet_id=row["tweet_id"],
+                other_key=row["tweet_id"],
             ))
 
-    db.save_archive(conn, tweet_id=tweet_id, source_url=source_url,
+    db.save_archive(conn, key=ref.key, source_url=ref.url,
                     canonical_url=info.canonical_url, items=items)
     return ArchiveResult(
-        tweet_id=tweet_id, status="ok", canonical_url=info.canonical_url,
+        key=ref.key, status="ok", canonical_url=info.canonical_url,
         photos=photos, videos=videos, new_files=new_files,
         duplicates=duplicates,
     )
 
 
-def dedupe_ids(ids: list[str]) -> list[str]:
-    seen: set[str] = set()
-    out = []
-    for tid in ids:
-        if tid not in seen:
-            seen.add(tid)
-            out.append(tid)
-    return out
-
-
 @dataclass
 class UnarchiveResult:
-    tweet_id: str
+    key: str
     status: str  # ok | not_found | failed
     media_files: int = 0
     missing_files: int = 0
     detail: str | None = None
 
 
-def unarchive_tweet(
+def unarchive_post(
     conn,
-    tweet_id: str,
+    key: str,
     *,
     media_dir: Path = MEDIA_DIR,
 ) -> UnarchiveResult:
-    """移除一条推文的数据库记录并删除其媒体文件。
+    """移除一条帖子的数据库记录并删除其媒体文件。
 
-    媒体文件名按 tweet_id 生成，不会与其他推文共享，故可按 link_to_hashes
+    媒体文件名按帖子键生成且带来源前缀，不会与其他帖子共享，故可按 link_to_hashes
     里的路径逐个删除；无论文件是否删除成功，DB 记录都移除，失败只记入 detail。
     """
-    rows = db.get_tweet_media(conn, tweet_id)
-    if not rows and db.get_processed(conn, tweet_id) is None:
-        return UnarchiveResult(tweet_id=tweet_id, status="not_found")
+    rows = db.get_post_media(conn, key)
+    if not rows and db.get_processed(conn, key) is None:
+        return UnarchiveResult(key=key, status="not_found")
 
     removed = missing = 0
     failures: list[str] = []
@@ -210,20 +206,15 @@ def unarchive_tweet(
         except OSError as e:
             failures.append(f"{path.name}: {e}")
 
-    db.delete_tweet(conn, tweet_id)
+    db.delete_post(conn, key)
     return UnarchiveResult(
-        tweet_id=tweet_id, status="ok",
+        key=key, status="ok",
         media_files=removed, missing_files=missing,
         detail="; ".join(failures) if failures else None,
     )
 
 
-def extract_all_ids(text: str) -> list[str]:
-    """提取文本中出现的全部状态 ID（bot 一条消息可能含多条链接）。"""
-    return _STATUS_RE.findall(text)
-
-
 __all__ = [
-    "ArchiveResult", "DuplicateHit", "UnarchiveResult", "archive_tweet",
-    "dedupe_ids", "extract_all_ids", "extract_tweet_id", "unarchive_tweet",
+    "ArchiveResult", "DuplicateHit", "UnarchiveResult", "archive_post",
+    "unarchive_post",
 ]

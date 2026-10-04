@@ -1,7 +1,8 @@
-"""Telegram bot：收到含推文链接的消息即自动归档媒体。
+"""Telegram bot：收到含帖子链接的消息即自动归档媒体。
 
+支持的来源：twitter/x、bsky.app、e621.net（见 tla/sources.py）。
 仅响应 .env 中 ALLOWED_USERS 列出的用户；其余消息静默忽略。
-Telegram 轮询断线由框架自动重连；FxTwitter 请求与媒体下载均自带重试，
+Telegram 轮询断线由框架自动重连；抓取请求与媒体下载均自带重试，
 连续网络故障时重建 HTTP 连接池。
 
 用法（项目根目录下）:
@@ -38,20 +39,19 @@ from tla import db  # noqa: E402
 from tla.archiver import (  # noqa: E402
     ArchiveResult,
     UnarchiveResult,
-    archive_tweet,
-    dedupe_ids,
-    extract_all_ids,
-    unarchive_tweet,
+    archive_post,
+    unarchive_post,
 )
 from tla.config import ALLOWED_USER_IDS, ALLOWED_USERNAMES, BOT_TOKEN, DB_PATH  # noqa: E402
-from tla.fxtwitter import extract_tweet_id, make_client  # noqa: E402
+from tla.http import make_client  # noqa: E402
+from tla.sources import extract_one, extract_refs  # noqa: E402
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("bot")
 
-# 单条推文的兜底上限：下层网络调用各自已有硬超时（见 tla/fxtwitter.py /
+# 单条帖子的兜底上限：下层网络调用各自已有硬超时（见 tla/http.py /
 # tla/downloader.py），这里再加一层整体上限，保证一条消息不会长时间占着锁
 ARCHIVE_TIMEOUT = 600.0
 # 等待归档锁的上限：上一条还在处理时不无限等，超时直接告诉用户稍后重发
@@ -84,28 +84,28 @@ def _format_result(r: ArchiveResult) -> str:
             parts.append(f"{r.videos} 个视频")
         line = f"✅ 已归档 {' + '.join(parts)}\n{r.canonical_url}"
         for d in r.duplicates[:3]:
-            src = d.other_canonical_url or f"tweet {d.other_tweet_id}"
-            line += f"\n⚠️ 内容与已有推文重复: {src}"
+            src = d.other_canonical_url or f"帖子 {d.other_key}"
+            line += f"\n⚠️ 内容与已有帖子重复: {src}"
         if len(r.duplicates) > 3:
             line += f"\n⚠️ 另有 {len(r.duplicates) - 3} 个重复项"
         return line
     if r.status in ("already", "already_deleted"):
-        return f"ℹ️ 此前已归档过：{r.canonical_url or r.tweet_id}"
+        return f"ℹ️ 此前已归档过：{r.canonical_url or r.key}"
     if r.status == "no_media":
-        return f"➖ 该帖无媒体：{r.canonical_url or r.tweet_id}"
+        return f"➖ 该帖无媒体：{r.canonical_url or r.key}"
     if r.status == "deleted":
-        return f"🚫 帖子不存在、已删除或不可见：{r.tweet_id}"
+        return f"🚫 帖子不存在、已删除或不可见：{r.key}"
     if _looks_network_failure(r.detail):
-        return f"🌐 网络错误：{r.tweet_id}\n{r.detail}\n稍后重发本链接即可续传"
-    return f"❌ 抓取失败：{r.tweet_id}\n{r.detail or '未知错误'}"
+        return f"🌐 网络错误：{r.key}\n{r.detail}\n稍后重发本链接即可续传"
+    return f"❌ 抓取失败：{r.key}\n{r.detail or '未知错误'}"
 
 
 def _format_unarchive(r: UnarchiveResult) -> str:
     if r.status == "not_found":
-        return f"ℹ️ 未找到归档记录：{r.tweet_id}"
+        return f"ℹ️ 未找到归档记录：{r.key}"
     if r.status == "failed":
-        return f"❌ 移除失败：{r.tweet_id}\n{r.detail or '未知错误'}"
-    line = f"🗑 已移除：{r.tweet_id}"
+        return f"❌ 移除失败：{r.key}\n{r.detail or '未知错误'}"
+    line = f"🗑 已移除：{r.key}"
     if r.media_files:
         line += f"（{r.media_files} 个媒体文件）"
     if r.missing_files:
@@ -174,22 +174,23 @@ def _make_handler(lock: asyncio.Lock):
         raw = _collect_link_sources(message)
         logger.info("收到消息（chat=%s user=%s）: %r", chat_id, uid, raw[:200])
 
-        ids = dedupe_ids(extract_all_ids(raw))
-        if not ids:
-            # 相册只有首条媒体带 caption（含推文链接），其余成员没有链接；
+        refs = extract_refs(raw)
+        if not refs:
+            # 相册只有首条媒体带 caption（含帖子链接），其余成员没有链接；
             # 若每个成员都回一句会刷屏，故相册中无链接的成员静默忽略
             if message.media_group_id:
-                logger.info("相册 %s 成员无推文链接，静默忽略（chat=%s user=%s）",
+                logger.info("相册 %s 成员无帖子链接，静默忽略（chat=%s user=%s）",
                             message.media_group_id, chat_id, uid)
                 return
-            logger.info("未识别到推文链接，忽略（chat=%s user=%s）", chat_id, uid)
+            logger.info("未识别到支持的帖子链接，忽略（chat=%s user=%s）", chat_id, uid)
             try:
-                await message.reply_text("未识别到推文链接", do_quote=True)
+                await message.reply_text(
+                    "未识别到支持的链接（twitter/x、bsky.app、e621.net）", do_quote=True)
             except TelegramError as e:
                 logger.error("回复发送失败（Telegram 侧网络问题，轮询会自动恢复）: %s", e)
             return
-        logger.info("识别到 %d 个推文 ID（chat=%s user=%s）: %s",
-                    len(ids), chat_id, uid, ids)
+        logger.info("识别到 %d 个帖子链接（chat=%s user=%s）: %s",
+                    len(refs), chat_id, uid, [r.key for r in refs])
 
         # 收到即回复，确认已接收；处理完再编辑成最终结果
         try:
@@ -215,25 +216,25 @@ def _make_handler(lock: asyncio.Lock):
                                     "⏳ 上一条还在处理中，本条已放弃；稍后重发即可")
                 return
             try:
-                for i, tid in enumerate(ids):
+                for i, ref in enumerate(refs):
                     t0 = time.monotonic()
                     try:
                         r = await asyncio.wait_for(
-                            archive_tweet(app.bot_data["client"], conn, tid),
+                            archive_post(app.bot_data["client"], conn, ref),
                             timeout=ARCHIVE_TIMEOUT,
                         )
                     except asyncio.TimeoutError:
                         r = ArchiveResult(
-                            tweet_id=tid, status="failed",
+                            key=ref.key, status="failed",
                             detail=f"归档超过 {ARCHIVE_TIMEOUT:.0f}s 未完成，已终止（疑似卡死）",
                         )
                         logger.error("归档 %s 超过 %.0fs 未完成，强制终止并释放锁"
                                      "（chat=%s user=%s）",
-                                     tid, ARCHIVE_TIMEOUT, chat_id, uid)
+                                     ref.key, ARCHIVE_TIMEOUT, chat_id, uid)
                     except Exception as e:
-                        r = ArchiveResult(tweet_id=tid, status="failed",
+                        r = ArchiveResult(key=ref.key, status="failed",
                                           detail=f"{type(e).__name__}: {e}")
-                        logger.exception("归档 %s 发生意外异常", tid)
+                        logger.exception("归档 %s 发生意外异常", ref.key)
                     results.append(r)
                     elapsed = time.monotonic() - t0
                     if r.status == "failed" and _looks_network_failure(r.detail):
@@ -241,15 +242,15 @@ def _make_handler(lock: asyncio.Lock):
                         await _reset_client(app)
                     if r.status in ("ok", "no_media", "already", "already_deleted"):
                         logger.info("归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
-                                    tid, r.status, r.photos, r.videos,
+                                    ref.key, r.status, r.photos, r.videos,
                                     len(r.duplicates), r.new_files, elapsed,
                                     f" {r.detail}" if r.detail else "")
                     else:
-                        logger.warning("归档 %s -> %s 耗时%.1fs%s", tid, r.status, elapsed,
+                        logger.warning("归档 %s -> %s 耗时%.1fs%s", ref.key, r.status, elapsed,
                                        f" {r.detail}" if r.detail else "")
                     if elapsed > 30:
-                        logger.warning("归档 %s 耗时 %.0fs，明显偏慢（网络或磁盘？）", tid, elapsed)
-                    if not r.done_before and i < len(ids) - 1:
+                        logger.warning("归档 %s 耗时 %.0fs，明显偏慢（网络或磁盘？）", ref.key, elapsed)
+                    if not r.done_before and i < len(refs) - 1:
                         await asyncio.sleep(2)
             finally:
                 lock.release()
@@ -267,9 +268,9 @@ def _make_handler(lock: asyncio.Lock):
 
 
 def _make_unarchive_handler(lock: asyncio.Lock):
-    """/unarchive（别名 /u）：移除推文记录与媒体。
+    """/unarchive（别名 /u）：移除帖子记录与媒体。
 
-    支持两种用法：命令后跟链接，或回复一条含推文链接的消息再发 /u。
+    支持两种用法：命令后跟链接，或回复一条含帖子链接的消息再发 /u。
     """
 
     async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -282,26 +283,27 @@ def _make_unarchive_handler(lock: asyncio.Lock):
         raw = _collect_link_sources(message)
         logger.info("收到 /unarchive 命令（chat=%s user=%s）: %r", chat_id, uid, raw[:200])
 
-        ids = dedupe_ids(extract_all_ids(raw))
-        if not ids:
-            bare = extract_tweet_id(" ".join(context.args))
-            if bare:
-                ids = [bare]
-        if not ids and message.reply_to_message:
+        refs = extract_refs(raw)
+        if not refs:
+            one = extract_one(" ".join(context.args))
+            if one:
+                refs = [one]
+        if not refs and message.reply_to_message:
             replied_raw = _collect_link_sources(message.reply_to_message)
             logger.info("命令未带链接，回退读取被回复消息（chat=%s）: %r",
                         chat_id, replied_raw[:200])
-            ids = dedupe_ids(extract_all_ids(replied_raw))
+            refs = extract_refs(replied_raw)
 
-        if not ids:
-            logger.info("未识别到推文链接（chat=%s user=%s）", chat_id, uid)
+        if not refs:
+            logger.info("未识别到支持的帖子链接（chat=%s user=%s）", chat_id, uid)
             try:
-                await message.reply_text("未识别到推文链接", do_quote=True)
+                await message.reply_text(
+                    "未识别到支持的链接（twitter/x、bsky.app、e621.net）", do_quote=True)
             except TelegramError:
                 pass
             return
-        logger.info("识别到 %d 个推文 ID（chat=%s user=%s）: %s",
-                    len(ids), chat_id, uid, ids)
+        logger.info("识别到 %d 个帖子链接（chat=%s user=%s）: %s",
+                    len(refs), chat_id, uid, [r.key for r in refs])
 
         conn = context.application.bot_data["conn"]
         results: list[UnarchiveResult] = []
@@ -319,15 +321,15 @@ def _make_unarchive_handler(lock: asyncio.Lock):
                 pass
             return
         try:
-            for tid in ids:
+            for ref in refs:
                 try:
-                    r = unarchive_tweet(conn, tid)
+                    r = unarchive_post(conn, ref.key)
                 except Exception as e:
-                    r = UnarchiveResult(tweet_id=tid, status="failed",
+                    r = UnarchiveResult(key=ref.key, status="failed",
                                         detail=f"{type(e).__name__}: {e}")
-                    logger.exception("移除 %s 发生意外异常", tid)
+                    logger.exception("移除 %s 发生意外异常", ref.key)
                 results.append(r)
-                logger.info("移除 %s -> %s 文件=%d%s", tid, r.status, r.media_files,
+                logger.info("移除 %s -> %s 文件=%d%s", ref.key, r.status, r.media_files,
                             f" {r.detail}" if r.detail else "")
         finally:
             lock.release()

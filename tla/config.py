@@ -52,4 +52,6 @@ def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
 ALLOWED_USER_IDS, ALLOWED_USERNAMES = _split_users(os.environ.get("ALLOWED_USERS", ""))
 
 HTTP_TIMEOUT = 30.0
-USER_AGENT = "twitter-likes-archive/1.0"
+# e621 官方要求 User-Agent 能标识身份并留联系方式，否则可能被拦（403）；
+# 默认值够用，被拦时在 .env 里改成带联系方式的串即可，无需改代码。
+USER_AGENT: str = os.environ.get("USER_AGENT", "twitter-likes-archive/1.0")

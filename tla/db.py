@@ -1,4 +1,9 @@
-"""SQLite 存储层：hash_to_links / link_to_hashes 双向映射 + processed_tweets 状态表。"""
+"""SQLite 存储层：hash_to_links / link_to_hashes 双向映射 + processed_tweets 状态表。
+
+表里的 tweet_id 列实际存的是「帖子键」（见 models.PostRef）：Twitter 沿用裸数字
+ID 以兼容历史数据，其余来源带 bsky: / e621: 前缀。列名保持不改，免去对已有
+archive.db 做数据迁移。
+"""
 
 from __future__ import annotations
 
@@ -56,28 +61,28 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA)
 
 
-def get_processed(conn: sqlite3.Connection, tweet_id: str) -> sqlite3.Row | None:
+def get_processed(conn: sqlite3.Connection, key: str) -> sqlite3.Row | None:
     return conn.execute(
-        "SELECT * FROM processed_tweets WHERE tweet_id = ?", (tweet_id,)
+        "SELECT * FROM processed_tweets WHERE tweet_id = ?", (key,)
     ).fetchone()
 
 
-def lookup_hash_sources(conn: sqlite3.Connection, sha256: str, exclude_tweet_id: str) -> list[sqlite3.Row]:
-    """查找同一哈希在其他推文中出现过的记录（用于重复内容提示）。"""
+def lookup_hash_sources(conn: sqlite3.Connection, sha256: str, exclude_key: str) -> list[sqlite3.Row]:
+    """查找同一哈希在其他帖子中出现过的记录（用于重复内容提示）。"""
     return conn.execute(
         """SELECT h.sha256, h.tweet_id, h.file_path, p.canonical_url
            FROM hash_to_links h
            LEFT JOIN processed_tweets p ON p.tweet_id = h.tweet_id
            WHERE h.sha256 = ? AND h.tweet_id != ?
            GROUP BY h.tweet_id""",
-        (sha256, exclude_tweet_id),
+        (sha256, exclude_key),
     ).fetchall()
 
 
 def save_archive(
     conn: sqlite3.Connection,
     *,
-    tweet_id: str,
+    key: str,
     source_url: str,
     canonical_url: str | None,
     items: list[dict],
@@ -93,28 +98,28 @@ def save_archive(
                    status = 'ok',
                    detail = NULL,
                    updated_at = excluded.updated_at""",
-            (tweet_id, source_url, canonical_url, ts),
+            (key, source_url, canonical_url, ts),
         )
         for it in items:
             conn.execute(
                 """INSERT OR REPLACE INTO hash_to_links
                    (sha256, tweet_id, media_index, file_path, media_type, archived_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (it["sha256"], tweet_id, it["media_index"], it["file_path"],
+                (it["sha256"], key, it["media_index"], it["file_path"],
                  it["media_type"], ts),
             )
             conn.execute(
                 """INSERT OR REPLACE INTO link_to_hashes
                    (tweet_id, media_index, sha256, file_path)
                    VALUES (?, ?, ?, ?)""",
-                (tweet_id, it["media_index"], it["sha256"], it["file_path"]),
+                (key, it["media_index"], it["sha256"], it["file_path"]),
             )
 
 
 def mark_status(
     conn: sqlite3.Connection,
     *,
-    tweet_id: str,
+    key: str,
     source_url: str,
     status: str,
     detail: str | None = None,
@@ -127,20 +132,20 @@ def mark_status(
                    status = excluded.status,
                    detail = excluded.detail,
                    updated_at = excluded.updated_at""",
-            (tweet_id, source_url, status, detail, now_iso()),
+            (key, source_url, status, detail, now_iso()),
         )
 
 
-def get_tweet_media(conn: sqlite3.Connection, tweet_id: str) -> list[sqlite3.Row]:
-    """返回该推文已入库的全部媒体记录（含文件路径），供移除文件用。"""
+def get_post_media(conn: sqlite3.Connection, key: str) -> list[sqlite3.Row]:
+    """返回该帖子已入库的全部媒体记录（含文件路径），供移除文件用。"""
     return conn.execute(
-        "SELECT * FROM link_to_hashes WHERE tweet_id = ?", (tweet_id,)
+        "SELECT * FROM link_to_hashes WHERE tweet_id = ?", (key,)
     ).fetchall()
 
 
-def delete_tweet(conn: sqlite3.Connection, tweet_id: str) -> None:
-    """移除一条推文在三张表中的全部记录。"""
+def delete_post(conn: sqlite3.Connection, key: str) -> None:
+    """移除一条帖子在三张表中的全部记录。"""
     with conn:
-        conn.execute("DELETE FROM link_to_hashes WHERE tweet_id = ?", (tweet_id,))
-        conn.execute("DELETE FROM hash_to_links WHERE tweet_id = ?", (tweet_id,))
-        conn.execute("DELETE FROM processed_tweets WHERE tweet_id = ?", (tweet_id,))
+        conn.execute("DELETE FROM link_to_hashes WHERE tweet_id = ?", (key,))
+        conn.execute("DELETE FROM hash_to_links WHERE tweet_id = ?", (key,))
+        conn.execute("DELETE FROM processed_tweets WHERE tweet_id = ?", (key,))
