@@ -32,6 +32,10 @@ DELAY_SECONDS: float = float(os.environ.get("DELAY_SECONDS", "2"))
 MEDIA_DIR: Path = _resolve(os.environ.get("MEDIA_DIR", "media"))
 DB_PATH: Path = _resolve(os.environ.get("DB_PATH", "archive.db"))
 MEDIA_FILES_PER_DIR: int = int(os.environ.get("MEDIA_FILES_PER_DIR", "1000"))
+# 图片近似反查（感知哈希 pHash）的最大汉明距离，取值 0-64。SHA-256 精确匹配落空时
+# 退回相似度比对，差异不超过该值即认为同一张图。10 可容忍 Telegram 的重压缩；
+# 调大更宽松但也更容易误判，调小更严格。
+PHASH_MAX_DISTANCE: int = int(os.environ.get("PHASH_MAX_DISTANCE", "10"))
 
 
 def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:

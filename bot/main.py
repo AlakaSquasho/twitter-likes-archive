@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import faulthandler
+import hashlib
 import io
 import logging
 import os
@@ -35,14 +36,20 @@ from telegram.request import HTTPXRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tla import db  # noqa: E402
+from tla import db, phash  # noqa: E402
 from tla.archiver import (  # noqa: E402
     ArchiveResult,
     UnarchiveResult,
     archive_post,
     unarchive_post,
 )
-from tla.config import ALLOWED_USER_IDS, ALLOWED_USERNAMES, BOT_TOKEN, DB_PATH  # noqa: E402
+from tla.config import (  # noqa: E402
+    ALLOWED_USER_IDS,
+    ALLOWED_USERNAMES,
+    BOT_TOKEN,
+    DB_PATH,
+    PHASH_MAX_DISTANCE,
+)
 from tla.http import make_client  # noqa: E402
 from tla.sources import extract_one, extract_refs  # noqa: E402
 
@@ -56,6 +63,10 @@ logger = logging.getLogger("bot")
 ARCHIVE_TIMEOUT = 600.0
 # 等待归档锁的上限：上一条还在处理时不无限等，超时直接告诉用户稍后重发
 LOCK_WAIT = 60.0
+# 单张图片反查时从 Telegram 取文件的硬上限（取文件同样是网络 await，必须兜底）
+IMAGE_FETCH_TIMEOUT = 60.0
+# 算图片感知哈希的硬上限（纯本地计算，正常只有几十毫秒，留足余量）
+PHASH_LOOKUP_TIMEOUT = 30.0
 
 # polling 异常退出后的重启策略。没有这层包裹时，run_polling 一抛异常进程就结束，
 # 而 nohup 启动的进程没有任何东西会把它拉起来——表现就是 bot 静默消失、日志无报错
@@ -147,21 +158,189 @@ def _collect_link_sources(message) -> str:
     return "\n".join(parts)
 
 
-def _make_handler(lock: asyncio.Lock):
-
-    async def _send_or_edit(pending, message, text: str) -> None:
-        """优先把占位回复编辑成最终结果；失败则改发新消息。"""
-        if pending is not None:
-            try:
-                await pending.edit_text(text)
-                return
-            except TelegramError as e:
-                logger.error("编辑结果失败，改为重发: %s", e)
+async def _send_or_edit(pending, message, text: str) -> None:
+    """优先把占位回复编辑成最终结果；失败则改发新消息。"""
+    if pending is not None:
         try:
-            # PTB 在私聊里 reply_text 默认不生成回复引用，需显式 do_quote=True
-            await message.reply_text(text, do_quote=True)
+            await pending.edit_text(text)
+            return
         except TelegramError as e:
-            logger.error("回复发送失败（Telegram 侧网络问题，轮询会自动恢复）: %s", e)
+            logger.error("编辑结果失败，改为重发: %s", e)
+    try:
+        # PTB 在私聊里 reply_text 默认不生成回复引用，需显式 do_quote=True
+        await message.reply_text(text, do_quote=True)
+    except TelegramError as e:
+        logger.error("回复发送失败（Telegram 侧网络问题，轮询会自动恢复）: %s", e)
+
+
+def _pick_single_image(message):
+    """消息就是一张图片时返回代表它的文件对象，否则 None。
+
+    photo 是一张图的多个尺寸（从小到大），取最后一个即最大尺寸；图片以「文件」
+    方式发送时落在 document 里，此时才保留原始字节。
+    """
+    if message.photo:
+        return message.photo[-1]
+    doc = message.document
+    if doc is not None and (doc.mime_type or "").startswith("image/"):
+        return doc
+    return None
+
+
+def _row_url(row) -> str:
+    return row["canonical_url"] or row["source_url"] or row["tweet_id"]
+
+
+def _urls_for_hashes(conn, sha256s: list[str]) -> list[str]:
+    """把内容哈希换成帖子链接（同一份内容可能被多个来源归档过）。"""
+    urls: list[str] = []
+    for sha256 in sha256s:
+        for row in db.lookup_hash_matches(conn, sha256):
+            url = _row_url(row)
+            if url not in urls:
+                urls.append(url)
+    return urls
+
+
+def _format_hash_lookup(rows) -> str:
+    """精确匹配（SHA-256 完全一致）的回复。"""
+    urls: list[str] = []
+    for row in rows:
+        url = _row_url(row)
+        if url not in urls:
+            urls.append(url)
+    if len(urls) == 1:
+        return f"🔍 完全匹配：{urls[0]}"
+    line = f"🔍 完全匹配（{len(urls)} 个帖子）："
+    for url in urls[:10]:
+        line += f"\n{url}"
+    if len(urls) > 10:
+        line += f"\n…另有 {len(urls) - 10} 个"
+    return line
+
+
+def _format_phash_lookup(distance: int, urls: list[str]) -> str:
+    """相似匹配的回复。始终带上差异值——只回一条时，这是判断可信度的唯一线索。"""
+    if distance == 0:
+        head = "🔍 完全匹配（字节不同，画面一致）"
+    else:
+        head = f"🔍 最相似（差异 {distance}/{phash.PHASH_BITS}）"
+    line = f"{head}：{urls[0]}"
+    for url in urls[1:5]:
+        line += f"\n{url}"
+    if len(urls) > 5:
+        line += f"\n…另有 {len(urls) - 5} 个"
+    return line
+
+
+async def _fetch_image_bytes(bot, file_id: str) -> bytes:
+    tg_file = await bot.get_file(file_id)
+    return bytes(await tg_file.download_as_bytearray())
+
+
+async def _handle_image_lookup(context: ContextTypes.DEFAULT_TYPE, message, image) -> None:
+    """把消息里的图片按内容哈希反查归档库，回对应的帖子链接。"""
+    chat_id = message.chat.id if message.chat else None
+    uid = message.from_user.id if message.from_user else None
+    size = image.file_size or 0
+    logger.info("收到图片，按哈希反查（chat=%s user=%s size=%d）", chat_id, uid, size)
+
+    try:
+        pending = await message.reply_text("⏳ 计算图片哈希…", do_quote=True)
+    except TelegramError as e:
+        logger.error("占位回复发送失败: %s", e)
+        pending = None
+
+    # Bot API 的 getFile 只能取 20MB 以内的文件，超了必然失败，先给明确提示
+    if size > 20 * 1024 * 1024:
+        logger.warning("图片 %d 字节超过 Bot API 下载上限（chat=%s）", size, chat_id)
+        await _send_or_edit(pending, message,
+                            f"❌ 图片 {size / 1024 / 1024:.1f}MB，超过 Telegram "
+                            "允许 bot 下载的 20MB 上限")
+        return
+
+    try:
+        raw = await asyncio.wait_for(_fetch_image_bytes(context.bot, image.file_id),
+                                     timeout=IMAGE_FETCH_TIMEOUT)
+    except asyncio.TimeoutError:
+        logger.error("取图片文件超过 %.0fs 未完成（chat=%s user=%s）",
+                     IMAGE_FETCH_TIMEOUT, chat_id, uid)
+        await _send_or_edit(pending, message,
+                            f"❌ 取图片文件超过 {IMAGE_FETCH_TIMEOUT:.0f}s 未完成，稍后重发")
+        return
+    except TelegramError as e:
+        logger.error("取图片文件失败（chat=%s user=%s）: %s", chat_id, uid, e)
+        await _send_or_edit(pending, message, f"❌ 取图片文件失败：{e}")
+        return
+    except Exception as e:
+        logger.exception("取图片文件发生意外异常（chat=%s user=%s）", chat_id, uid)
+        await _send_or_edit(pending, message, f"❌ 取图片文件出错：{type(e).__name__}: {e}")
+        return
+
+    digest = hashlib.sha256(raw).hexdigest()
+    conn = context.application.bot_data["conn"]
+    try:
+        rows = db.lookup_hash_matches(conn, digest)
+    except Exception as e:
+        logger.exception("按哈希查询失败（chat=%s user=%s）", chat_id, uid)
+        await _send_or_edit(pending, message, f"❌ 查询出错：{type(e).__name__}: {e}")
+        return
+    if rows:
+        logger.info("图片 SHA-256 %s 精确命中 %d 条记录（chat=%s user=%s）",
+                    digest[:16], len(rows), chat_id, uid)
+        await _send_or_edit(pending, message, _format_hash_lookup(rows))
+        return
+    logger.info("图片 SHA-256 %s 未命中，改用感知哈希比对（chat=%s user=%s）",
+                digest[:16], chat_id, uid)
+    await _send_or_edit(pending, message, await _phash_lookup(conn, raw, chat_id, uid))
+
+
+async def _phash_lookup(conn, raw: bytes, chat_id, uid) -> str:
+    """精确匹配落空后，按感知哈希找最相似的一张，返回回复文案。
+
+    这条路径存在的理由：图片只要被重新编码（Telegram 转发必压缩）字节就变了，
+    SHA-256 必然查不到，而 pHash 对这种改动不敏感。
+    """
+    try:
+        # 解码是 CPU 密集的，放工作线程。to_thread 无法取消，超时只是把 handler
+        # 放出来（进程不会因此卡死），后台线程算完自己结束。
+        query = await asyncio.wait_for(
+            asyncio.to_thread(phash.compute_phash_bytes, raw),
+            timeout=PHASH_LOOKUP_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        logger.error("算感知哈希超过 %.0fs 未完成（chat=%s user=%s）",
+                     PHASH_LOOKUP_TIMEOUT, chat_id, uid)
+        return f"❌ 算图片感知哈希超过 {PHASH_LOOKUP_TIMEOUT:.0f}s 未完成，稍后重发"
+    except Exception as e:
+        logger.exception("算感知哈希出错（chat=%s user=%s）", chat_id, uid)
+        return f"❌ 算感知哈希出错：{type(e).__name__}: {e}"
+    if query is None:
+        logger.warning("图片无法解码（chat=%s user=%s）", chat_id, uid)
+        return "❌ 无法解析这张图片（格式不支持或文件已损坏）"
+    if phash.is_degenerate(query):
+        # 纯色/近空白的图交流系数全趋 0，大量无关图片会被压成同一个哈希，
+        # 此时宁可说"不可靠"也不能回一条看似确定的错链接
+        logger.info("图片内容过于单一，跳过相似匹配（chat=%s user=%s）", chat_id, uid)
+        return "⚠️ 这张图内容过于单一（纯色或近乎空白），感知哈希不可靠，未做相似匹配"
+    try:
+        candidates = db.iter_phashes(conn)
+        hit = phash.best_match(query, candidates, PHASH_MAX_DISTANCE)
+    except Exception as e:
+        logger.exception("相似度比对出错（chat=%s user=%s）", chat_id, uid)
+        return f"❌ 相似度比对出错：{type(e).__name__}: {e}"
+    if hit is None:
+        logger.info("感知哈希也未命中（候选 %d 个，chat=%s user=%s）",
+                    len(candidates), chat_id, uid)
+        return "🔍 未找到匹配的归档记录（精确与相似都没有）"
+    distance, sha256s = hit
+    urls = _urls_for_hashes(conn, sha256s)
+    logger.info("感知哈希命中：差异 %d/%d，帖子 %s（chat=%s user=%s）",
+                distance, phash.PHASH_BITS, urls, chat_id, uid)
+    return _format_phash_lookup(distance, urls)
+
+
+def _make_handler(lock: asyncio.Lock):
 
     async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.effective_message
@@ -181,6 +360,11 @@ def _make_handler(lock: asyncio.Lock):
             if message.media_group_id:
                 logger.info("相册 %s 成员无帖子链接，静默忽略（chat=%s user=%s）",
                             message.media_group_id, chat_id, uid)
+                return
+            # 只发一张图片（无链接）时按内容哈希反查它出自哪条已归档帖子
+            image = _pick_single_image(message)
+            if image is not None:
+                await _handle_image_lookup(context, message, image)
                 return
             logger.info("未识别到支持的帖子链接，忽略（chat=%s user=%s）", chat_id, uid)
             try:

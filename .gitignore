@@ -5,3 +5,4 @@ backfill_errors.log
 __pycache__/
 *.pyc
 .venv/
+CLAUDE.md

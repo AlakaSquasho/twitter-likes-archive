@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
 
-from . import db, sources
+from . import db, phash, sources
 from .config import MEDIA_DIR, MEDIA_FILES_PER_DIR
 from .downloader import (
     DownloadFailed,
@@ -17,8 +19,34 @@ from .downloader import (
 )
 from .models import FetchFailed, MediaItem, PostDeleted, PostRef
 
+logger = logging.getLogger("tla.archiver")
+
 # 这些状态视为"已完成"，重跑直接跳过（幂等）
 _DONE_STATUSES = {"ok", "no_media", "deleted"}
+
+
+async def _index_photo_phashes(conn, items: list[dict], media_dir: Path) -> None:
+    """给刚落库的图片补感知哈希索引（相似图片反查用）。
+
+    刻意做成"尽力而为"：这一步失败绝不能影响归档本身，故整体吞掉异常只记日志。
+    也顺带补上此前复用的 cached_items——旧归档的图片因此会随重跑逐步建好索引。
+    """
+    targets = [
+        (it["sha256"], media_dir.parent / it["file_path"])
+        for it in items
+        if it["media_type"] == "photo" and phash.is_indexable(it["file_path"])
+    ]
+    if not targets:
+        return
+    done = db.indexed_phashes(conn, [sha for sha, _ in targets])
+    pending = [(sha, p) for sha, p in targets if sha not in done]
+    if not pending:
+        return
+    # 解码是 CPU 密集的，放工作线程；但 sqlite 连接默认 check_same_thread=True，
+    # 不能跨线程用，所以只有计算进线程，写库仍回到事件循环线程
+    pairs = await asyncio.to_thread(phash.compute_many, pending)
+    if pairs:
+        db.save_phashes(conn, pairs)
 
 
 @dataclass
@@ -162,6 +190,11 @@ async def archive_post(
 
     db.save_archive(conn, key=ref.key, source_url=ref.url,
                     canonical_url=info.canonical_url, items=items)
+    # 索引建在归档之后，且失败不影响归档结果
+    try:
+        await _index_photo_phashes(conn, items, media_dir)
+    except Exception:
+        logger.exception("为 %s 建感知哈希索引失败（不影响本次归档）", ref.key)
     return ArchiveResult(
         key=ref.key, status="ok", canonical_url=info.canonical_url,
         photos=photos, videos=videos, new_files=new_files,
