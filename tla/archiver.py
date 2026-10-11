@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -54,6 +55,8 @@ class DuplicateHit:
     sha256: str
     other_canonical_url: str | None
     other_key: str
+    # 已经把这份新下载的文件换成指向上面的已有文件的硬链接，故磁盘上没有多出字节
+    shared: bool = False
 
 
 @dataclass
@@ -70,6 +73,54 @@ class ArchiveResult:
     @property
     def done_before(self) -> bool:
         return self.status.startswith("already")
+
+
+def _already_result(conn, key: str) -> ArchiveResult | None:
+    """该键已处理完则返回对应的 already 结果，否则 None。"""
+    prev = db.get_processed(conn, key)
+    if not prev or prev["status"] not in _DONE_STATUSES:
+        return None
+    return ArchiveResult(
+        key=key,
+        status="already_deleted" if prev["status"] == "deleted" else "already",
+        canonical_url=prev["canonical_url"],
+        detail="已归档，跳过",
+    )
+
+
+def _share_existing_file(rows, path: Path, media_root: Path) -> str | None:
+    """把 path 换成指向「同内容、别处已有」那个文件的硬链接，返回复用的相对路径。
+
+    返回 None 表示没换成（没有可用目标，或文件系统不支持/跨设备），此时 path 原封
+    不动仍是独立的完整副本——绝不留下指向空气的路径。
+
+    内容哈希只有把字节下下来才算得出来，所以「拦截重复」只能发生在这一步：下载
+    省不掉（事前唯一能拦的是「整条帖子已归档」与「是转发帖」那两条短路），但可以
+    不必再留一份字节。硬链接让两个帖子各自的名字都指向同一份数据，unarchive 按
+    link_to_hashes 里的路径逐个删名字，删掉一个另一个照旧可读。
+    """
+    for row in rows:
+        other = media_root / row["file_path"]
+        try:
+            if not other.exists() or other.samefile(path):
+                continue
+        except OSError:
+            continue
+        # 先建在临时名字上再原子换过去：中途失败也还是原来那份独立副本
+        tmp = path.with_name(path.name + ".link")
+        try:
+            os.link(other, tmp)
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("复用 %s 的同一份数据失败，保留独立副本: %s",
+                           row["file_path"], e)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            continue
+        return str(row["file_path"])
+    return None
 
 
 async def archive_post(
@@ -89,14 +140,9 @@ async def archive_post(
     else:
         ref = target
 
-    prev = db.get_processed(conn, ref.key)
-    if prev and prev["status"] in _DONE_STATUSES:
-        st = ("already_deleted" if prev["status"] == "deleted"
-              else "already")
-        return ArchiveResult(
-            key=ref.key, status=st, canonical_url=prev["canonical_url"],
-            detail="已归档，跳过",
-        )
+    hit = _already_result(conn, ref.key)
+    if hit is not None:
+        return hit
 
     try:
         info = await sources.fetch(client, ref)
@@ -113,6 +159,21 @@ async def archive_post(
         db.mark_status(conn, key=ref.key, source_url=ref.url,
                        status="failed", detail=detail)
         return ArchiveResult(key=ref.key, status="failed", detail=detail)
+
+    # 转发帖：请求的 key 是「转发」的 id，内容却是被转发的原帖的。
+    # 若照请求的 id 入库，同一份媒体会以两个 key 各落一份、库里多一条重复记录、
+    # 磁盘上多一份文件——故改按内容真正的归属归档。
+    # info 本来就是原帖的数据，直接复用，不再多抓一次。
+    # 只在来源明确报告「这是转发」时才动（info.is_repost），免得把别处的
+    # canonical_url 差异（如 Bluesky 用 DID 请求时返回 handle）也当成重定向。
+    redirect = (sources.extract_one(info.canonical_url)
+                if info.is_repost and info.canonical_url else None)
+    if redirect is not None and redirect.key != ref.key:
+        logger.info("%s 是转发帖，改按被转发的原帖 %s 归档", ref.key, redirect.key)
+        ref = redirect
+        hit = _already_result(conn, ref.key)
+        if hit is not None:
+            return hit
 
     if not info.media:
         db.mark_status(conn, key=ref.key, source_url=ref.url, status="no_media")
@@ -144,6 +205,7 @@ async def archive_post(
     photos = videos = new_files = 0
 
     for m, cached in entries:
+        fresh = None
         if cached is not None:
             digest, rel_path = cached["sha256"], cached["file_path"]
         else:
@@ -170,6 +232,17 @@ async def archive_post(
             digest = dl.sha256
             rel_path = str(dl.file_path.relative_to(media_dir.parent))
             new_files += 1
+            fresh = dl.file_path
+
+        # 同内容此前是否已在别的帖子（别的来源也算）落过盘，查一次给两处用
+        others = db.lookup_hash_sources(conn, digest, ref.key)
+        shared = False
+        if fresh is not None and others:
+            reused = _share_existing_file(others, fresh, media_dir.parent)
+            if reused is not None:
+                shared = True
+                logger.info("%s 的媒体 %d 与 %s 内容相同，改为共用同一份文件",
+                            ref.key, m.index, reused)
 
         items.append({
             "media_index": m.index,
@@ -181,11 +254,12 @@ async def archive_post(
             photos += 1
         else:
             videos += 1
-        for row in db.lookup_hash_sources(conn, digest, ref.key):
+        for row in others:
             duplicates.append(DuplicateHit(
                 sha256=digest,
                 other_canonical_url=row["canonical_url"],
                 other_key=row["tweet_id"],
+                shared=shared,
             ))
 
     db.save_archive(conn, key=ref.key, source_url=ref.url,

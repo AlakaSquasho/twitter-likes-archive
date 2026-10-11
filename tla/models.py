@@ -31,6 +31,11 @@ class MediaItem:
 class PostInfo:
     canonical_url: str
     media: list[MediaItem]
+    # 内容其实是一次转发（repost/boost），canonical_url 指向的是被转发的原帖。
+    # FxTwitter 对 /status/<转发id> 返回的就是原帖：内容、媒体、canonical_url 全是
+    # 原帖的，只有 reposted_by 标明是谁转的。archiver 据此把归档目标换成原帖，
+    # 否则同一份媒体会以「转发 id」和「原帖 id」两个键各落一份。
+    is_repost: bool = False
 
 
 @dataclass(frozen=True)

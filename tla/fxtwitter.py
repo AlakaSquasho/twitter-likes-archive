@@ -91,7 +91,10 @@ def parse_response(data: dict, fallback_id: str) -> PostInfo:
         )
 
     canonical_url = f"https://x.com/{screen_name}/status/{tweet.get('id', fallback_id)}"
-    return PostInfo(canonical_url=canonical_url, media=items)
+    # FxTwitter 命中转发时会把整个 status 换成被转发的原帖，只在 reposted_by 里
+    # 留下「谁转的」；此时上面的 id 与 canonical_url 都是原帖的，与请求的键不符。
+    return PostInfo(canonical_url=canonical_url, media=items,
+                    is_repost=bool(tweet.get("reposted_by")))
 
 
 async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:

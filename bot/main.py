@@ -36,7 +36,7 @@ from telegram.request import HTTPXRequest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tla import db, phash  # noqa: E402
+from tla import db, ingest, phash  # noqa: E402
 from tla.archiver import (  # noqa: E402
     ArchiveResult,
     UnarchiveResult,
@@ -48,6 +48,10 @@ from tla.config import (  # noqa: E402
     ALLOWED_USERNAMES,
     BOT_TOKEN,
     DB_PATH,
+    INGEST_HOST,
+    INGEST_NOTIFY_CHAT_ID,
+    INGEST_PORT,
+    INGEST_TOKEN,
     PHASH_MAX_DISTANCE,
 )
 from tla.http import make_client  # noqa: E402
@@ -63,6 +67,8 @@ logger = logging.getLogger("bot")
 ARCHIVE_TIMEOUT = 600.0
 # 等待归档锁的上限：上一条还在处理时不无限等，超时直接告诉用户稍后重发
 LOCK_WAIT = 60.0
+# 油猴脚本发起的归档，回执首行加这个标记，与手动转发链接的回执区分开
+INGEST_REPLY_HEADER = "⚡ 来自 x.com 点赞"
 # 单张图片反查时从 Telegram 取文件的硬上限（取文件同样是网络 await，必须兜底）
 IMAGE_FETCH_TIMEOUT = 60.0
 # 算图片感知哈希的硬上限（纯本地计算，正常只有几十毫秒，留足余量）
@@ -96,7 +102,10 @@ def _format_result(r: ArchiveResult) -> str:
         line = f"✅ 已归档 {' + '.join(parts)}\n{r.canonical_url}"
         for d in r.duplicates[:3]:
             src = d.other_canonical_url or f"帖子 {d.other_key}"
-            line += f"\n⚠️ 内容与已有帖子重复: {src}"
+            if d.shared:
+                line += f"\n♻️ 内容与已有帖子重复，已共用同一份文件: {src}"
+            else:
+                line += f"\n⚠️ 内容与已有帖子重复: {src}"
         if len(r.duplicates) > 3:
             line += f"\n⚠️ 另有 {len(r.duplicates) - 3} 个重复项"
         return line
@@ -136,6 +145,13 @@ async def _reset_client(app: Application) -> None:
             await asyncio.wait_for(old.aclose(), timeout=10)
         except Exception:
             pass
+
+
+async def _maybe_reset_client(app: Application, detail: str | None) -> None:
+    """归档失败且原因是网络层时重建连接池。bot handler 与 ingest 接口共用。"""
+    if _looks_network_failure(detail):
+        logger.warning("检测到网络故障，重建 httpx 客户端: %s", detail)
+        await _reset_client(app)
 
 
 def _collect_link_sources(message) -> str:
@@ -421,9 +437,8 @@ def _make_handler(lock: asyncio.Lock):
                         logger.exception("归档 %s 发生意外异常", ref.key)
                     results.append(r)
                     elapsed = time.monotonic() - t0
-                    if r.status == "failed" and _looks_network_failure(r.detail):
-                        logger.warning("检测到网络故障，重建 httpx 客户端: %s", r.detail)
-                        await _reset_client(app)
+                    if r.status == "failed":
+                        await _maybe_reset_client(app, r.detail)
                     if r.status in ("ok", "no_media", "already", "already_deleted"):
                         logger.info("归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
                                     ref.key, r.status, r.photos, r.videos,
@@ -552,6 +567,70 @@ def _dump_pending_tasks() -> None:
         logger.warning("任务 %s:\n%s", t.get_name(), buf.getvalue())
 
 
+async def _start_ingest(app: Application) -> None:
+    """起本地归档接口（油猴在 x.com 点赞时把链接发进来，见 tla/ingest.py）。
+
+    刻意吞掉一切异常：post_init 抛异常会让整个 Application 启动失败并进入重启
+    循环，端口被占用之类的破事绝不能把 bot 一起拖死——降级成「bot 照常跑，只是
+    没有这个接口」即可。
+    """
+    conn = app.bot_data.get("conn")
+    lock = app.bot_data.get("lock")
+    if conn is None or lock is None:
+        logger.error("ingest 未启动：bot_data 里缺 conn 或 lock")
+        return
+
+    chat_id = INGEST_NOTIFY_CHAT_ID
+    kwargs: dict = {}
+    if chat_id is None:
+        logger.warning("ingest：没有可用的回执 chat（ALLOWED_USERS 里没有数字 ID，"
+                       "INGEST_NOTIFY_CHAT_ID 也没配），归档结果只在日志里可见")
+    else:
+        async def notify_send(text: str):
+            return await app.bot.send_message(chat_id=chat_id, text=text)
+
+        async def notify_edit(pending, text: str) -> None:
+            try:
+                await pending.edit_text(text)
+            except TelegramError as e:
+                logger.error("ingest：编辑回执失败，改为重发: %s", e)
+                try:
+                    await app.bot.send_message(chat_id=chat_id, text=text)
+                except TelegramError as e2:
+                    logger.error("ingest：回执重发也失败: %s", e2)
+
+        kwargs["notify_send"] = notify_send
+        kwargs["notify_edit"] = notify_edit
+
+    try:
+        server = await ingest.start_server(
+            conn=conn,
+            lock=lock,
+            # 取值器而非客户端本身：网络故障时 _reset_client 会换掉它
+            get_client=lambda: app.bot_data["client"],
+            token=INGEST_TOKEN,
+            host=INGEST_HOST,
+            port=INGEST_PORT,
+            format_result=_format_result,
+            # 首行打个标记，好和手动转发链接的回执区分开
+            header=INGEST_REPLY_HEADER,
+            on_network_failure=lambda detail: _maybe_reset_client(app, detail),
+            **kwargs,
+        )
+    except Exception as e:
+        logger.error("ingest 接口启动失败（bot 继续运行，只是没有该接口）: %s: %s",
+                     type(e).__name__, e)
+        return
+
+    app.bot_data["ingest_server"] = server
+    logger.info("ingest 接口已监听 %s，回执发往 chat=%s",
+                ingest.bound_addresses(server),
+                chat_id if chat_id is not None else "（无）")
+    if INGEST_HOST in ("127.0.0.1", "localhost", "::1"):
+        logger.warning("ingest：INGEST_HOST=%s 只监听本机。浏览器在另一台机器上时，"
+                       "要改成归档机的局域网 IP 才能连上", INGEST_HOST)
+
+
 async def _post_init(app: Application) -> None:
     app.bot_data["client"] = make_client()
     try:
@@ -559,12 +638,22 @@ async def _post_init(app: Application) -> None:
             signal.SIGUSR1, _dump_pending_tasks)
     except (NotImplementedError, RuntimeError) as e:
         logger.warning("无法注册 SIGUSR1 诊断信号（按需排查将不可用）: %s", e)
+    if INGEST_TOKEN:
+        await _start_ingest(app)
     me = await app.bot.get_me()
     n = len(ALLOWED_USER_IDS) + len(ALLOWED_USERNAMES)
     print(f"bot 已启动: @{me.username}（允许 {n} 个用户）")
 
 
 async def _post_shutdown(app: Application) -> None:
+    server = app.bot_data.get("ingest_server")
+    if server is not None:
+        server.close()
+        try:
+            # 关闭后不再收新连接；等在途 handler 收尾，但给它一个上限
+            await asyncio.wait_for(server.wait_closed(), timeout=5)
+        except Exception:
+            pass
     client = app.bot_data.get("client")
     if client:
         await client.aclose()
@@ -631,6 +720,9 @@ def _build_application() -> Application:
     # filters.ALL：白名单用户的所有消息都会进入 handler 打日志（相册中无链接
     # 的成员静默忽略），便于区分「没收到」还是「没识别出链接」；命令除外
     lock = asyncio.Lock()
+    # ingest 接口也要用同一把锁才能与 bot 的归档互斥（否则两个进程/两条路径会
+    # 同时打开同一个 .part 临时文件，见 tla/ingest.py 顶部）
+    app.bot_data["lock"] = lock
     app.add_handler(MessageHandler(
         filters.ALL & ~filters.COMMAND & user_filter,
         _make_handler(lock),

@@ -37,6 +37,16 @@ MEDIA_FILES_PER_DIR: int = int(os.environ.get("MEDIA_FILES_PER_DIR", "1000"))
 # 调大更宽松但也更容易误判，调小更严格。
 PHASH_MAX_DISTANCE: int = int(os.environ.get("PHASH_MAX_DISTANCE", "10"))
 
+# 本地归档 HTTP 接口：油猴脚本在 x.com 点赞时把帖子链接发到这里，触发归档。
+# 走这里而不是 Telegram——Bot API 无法以「用户」身份向 bot 投递消息。留空则
+# 完全不启动该接口，对不用这个功能的部署零影响。
+INGEST_TOKEN: str = os.environ.get("INGEST_TOKEN", "")
+# 浏览器与归档机通常不是同一台机器，须填归档机的局域网 IP，否则只监听本机。
+INGEST_HOST: str = os.environ.get("INGEST_HOST", "127.0.0.1")
+INGEST_PORT: int = int(os.environ.get("INGEST_PORT", "8765"))
+# 请求体上限（字节）。体里只有一条链接或一个裸推文 ID，64KB 已极宽松。
+INGEST_MAX_BODY: int = int(os.environ.get("INGEST_MAX_BODY", "65536"))
+
 
 def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
     """解析逗号分隔的 ALLOWED_USERS：纯数字视为 user_id，其余按用户名。"""
@@ -54,6 +64,24 @@ def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
 
 
 ALLOWED_USER_IDS, ALLOWED_USERNAMES = _split_users(os.environ.get("ALLOWED_USERS", ""))
+
+
+def _resolve_notify_chat(raw: str) -> int | None:
+    """解析回执发往哪个 chat：显式配置优先，否则用第一个白名单用户的私聊。
+
+    私聊的 chat_id 与 user_id 是同一个数，故可直接拿 ALLOWED_USERS 里的数字 ID
+    当默认值，省掉一次配置。填了非数字则直接抛错——启动时炸掉好过静默不回执。
+    """
+    raw = raw.strip()
+    if raw:
+        return int(raw)
+    return ALLOWED_USER_IDS[0] if ALLOWED_USER_IDS else None
+
+
+# 点赞自动归档的回执发往何处。填负数群 ID 则发群；留空则发到上面那个私聊。
+# 两者都没有（ALLOWED_USERS 只填了用户名）时为 None，接口照常工作，只是不回执。
+INGEST_NOTIFY_CHAT_ID: int | None = _resolve_notify_chat(
+    os.environ.get("INGEST_NOTIFY_CHAT_ID", ""))
 
 HTTP_TIMEOUT = 30.0
 # e621 官方要求 User-Agent 能标识身份并留联系方式，否则可能被拦（403）；
