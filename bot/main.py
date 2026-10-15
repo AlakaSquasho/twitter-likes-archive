@@ -49,6 +49,7 @@ from tla.config import (  # noqa: E402
     BOT_TOKEN,
     DB_PATH,
     INGEST_HOST,
+    INGEST_NOTIFY_ALREADY,
     INGEST_NOTIFY_CHAT_ID,
     INGEST_PORT,
     INGEST_TOKEN,
@@ -599,8 +600,18 @@ async def _start_ingest(app: Application) -> None:
                 except TelegramError as e2:
                     logger.error("ingest：回执重发也失败: %s", e2)
 
+        async def notify_delete(pending, fallback_text: str) -> None:
+            """撤回占位回执（结果为「已归档过」而 INGEST_NOTIFY_ALREADY=false 时）。
+            撤不掉就退而编辑成结果文本，免得留下一条永远停在「⏳ 归档中…」的消息。"""
+            try:
+                await pending.delete()
+            except TelegramError as e:
+                logger.error("ingest：撤回占位回执失败，改为照发结果: %s", e)
+                await notify_edit(pending, fallback_text)
+
         kwargs["notify_send"] = notify_send
         kwargs["notify_edit"] = notify_edit
+        kwargs["notify_delete"] = notify_delete
 
     try:
         server = await ingest.start_server(
@@ -614,6 +625,9 @@ async def _start_ingest(app: Application) -> None:
             format_result=_format_result,
             # 首行打个标记，好和手动转发链接的回执区分开
             header=INGEST_REPLY_HEADER,
+            # 「已归档过」这种结果要不要也回一条（见下方启动日志）。
+            # 只影响这个接口；人直接发给 bot 的链接走另一个 handler，永远照常回复。
+            notify_already=INGEST_NOTIFY_ALREADY,
             on_network_failure=lambda detail: _maybe_reset_client(app, detail),
             **kwargs,
         )
@@ -623,9 +637,11 @@ async def _start_ingest(app: Application) -> None:
         return
 
     app.bot_data["ingest_server"] = server
-    logger.info("ingest 接口已监听 %s，回执发往 chat=%s",
+    # 生效的策略写进日志：改 .env 要重启，写出来才好核对改没改到
+    logger.info("ingest 接口已监听 %s，回执发往 chat=%s（已归档过的回执=%s）",
                 ingest.bound_addresses(server),
-                chat_id if chat_id is not None else "（无）")
+                chat_id if chat_id is not None else "（无）",
+                "开" if INGEST_NOTIFY_ALREADY else "关")
     if INGEST_HOST in ("127.0.0.1", "localhost", "::1"):
         logger.warning("ingest：INGEST_HOST=%s 只监听本机。浏览器在另一台机器上时，"
                        "要改成归档机的局域网 IP 才能连上", INGEST_HOST)

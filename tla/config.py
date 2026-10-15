@@ -27,6 +27,21 @@ def _resolve(value: str) -> Path:
     return p if p.is_absolute() else BASE_DIR / p
 
 
+def _resolve_flag(raw: str, default: bool) -> bool:
+    """解析布尔开关：留空取默认，认得出的是那几种常见写法，认不出直接抛错。
+
+    与 _resolve_notify_chat 同样的取舍：写错了就在启动时炸掉，好过静默按相反的意思跑。
+    """
+    raw = raw.strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"无法识别的布尔值: {raw!r}（请用 true / false）")
+
+
 BOT_TOKEN: str = os.environ.get("BOT_TOKEN", "")
 DELAY_SECONDS: float = float(os.environ.get("DELAY_SECONDS", "2"))
 MEDIA_DIR: Path = _resolve(os.environ.get("MEDIA_DIR", "media"))
@@ -46,6 +61,12 @@ INGEST_HOST: str = os.environ.get("INGEST_HOST", "127.0.0.1")
 INGEST_PORT: int = int(os.environ.get("INGEST_PORT", "8765"))
 # 请求体上限（字节）。体里只有一条链接或一个裸推文 ID，64KB 已极宽松。
 INGEST_MAX_BODY: int = int(os.environ.get("INGEST_MAX_BODY", "65536"))
+# 归档接口的回执策略：结果本来就是「已归档过」时，要不要也发一条 Telegram 回执。
+# 油猴那边点赞→取消→再点赞是两次点赞操作，第二次必然落到 already；不想在 Telegram
+# 里看到它就设成 false。浏览器里的提示不受影响，照旧显示。
+# 只影响这个接口：人直接发给 bot 的链接一律照常回复（那条路径不经过这里）。
+INGEST_NOTIFY_ALREADY: bool = _resolve_flag(
+    os.environ.get("INGEST_NOTIFY_ALREADY", ""), True)
 
 
 def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:

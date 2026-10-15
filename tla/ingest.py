@@ -47,6 +47,9 @@ PLACEHOLDER_DELAY = 3.0
 NotifySend = Callable[[str], Awaitable[Any]]
 # 把上面的句柄编辑成最终文本
 NotifyEdit = Callable[[Any, str], Awaitable[None]]
+# 撤回句柄对应的消息。第二个参数是 **撤回失败时的退路文本**（不是要发出去的内容）——
+# 撤不掉时改用它把那条消息编辑成结果，免得留下一条永远停在「⏳ 归档中…」的死消息。
+NotifyDelete = Callable[[Any, str], Awaitable[None]]
 # 归档失败时的回调，由调用方决定什么算网络故障、要不要重建连接池。
 # 注意这些别名是**普通赋值**、会在导入时立即求值——`from __future__ import
 # annotations` 只对注解生效，管不到这里。故不能用 `str | None` 那种写法
@@ -241,6 +244,21 @@ async def _notify_edit(edit: NotifyEdit | None, pending: Any, text: str) -> None
         logger.error("ingest：编辑回执失败: %s", e)
 
 
+async def _notify_delete(
+    delete: NotifyDelete | None, pending: Any, fallback_text: str,
+) -> None:
+    """撤回 pending 那条消息；撤不掉由调用方接的回调自己退路（见 NotifyDelete）。
+
+    pending 为 None 表示压根没发过消息——这里什么都不做，那正是「一条都不发」。
+    """
+    if delete is None or pending is None:
+        return
+    try:
+        await delete(pending, fallback_text)
+    except Exception as e:
+        logger.error("ingest：撤回占位消息失败: %s", e)
+
+
 async def _placeholder_later(
     send: NotifySend | None,
     finished: asyncio.Event,
@@ -319,6 +337,8 @@ def make_handler(
     header: str = "",
     notify_send: NotifySend | None = None,
     notify_edit: NotifyEdit | None = None,
+    notify_delete: NotifyDelete | None = None,
+    notify_already: bool = True,
     on_network_failure: NetworkFailureHook | None = None,
     archive_timeout: float = ARCHIVE_TIMEOUT,
     lock_wait: float = LOCK_WAIT,
@@ -333,10 +353,15 @@ def make_handler(
     header 会作为首行加在本接口发出的每条消息前，好让收件人一眼分出手动转发的
     链接与自动归档的来源。
 
-    **每次请求都回一条**，包括 already / already_deleted：回执条数对应的是调用方
+    默认**每个请求回一条**，包括 already / already_deleted：回执条数对应的是调用方
    报了「几次归档请求」，不是「服务端归档了几条」。同一次点赞被客户端报来两次
    属于客户端的 bug，该在客户端修（见 userscript 里点击兜底那条），服务端分不清
    它和「用户确实又点了一次赞」，替它静音就会把真话也一起吞掉。
+
+    notify_already=False 则给后者留一个正当出口：结果是 already / already_deleted
+   时不回——「我确实又点了一次赞，但不想被它打扰」。只该由调用方按需打开，且只影响
+   本接口。静音时若已经发过占位消息，要用 notify_delete 撤掉，故那个开关与它是一对
+   （没接撤回回调时会退回照常回执：宁可多发一条，也不留下一条死转圈的消息）。
     """
 
     def titled(text: str) -> str:
@@ -399,7 +424,13 @@ def make_handler(
                     "⏳ 上一条还在处理中，本条已放弃；稍后重试即可"))
                 raise _Reject(503, "busy", True, "等待归档锁超时")
 
-            await settle(pending, render(result))
+            if not notify_already and result.done_before and notify_delete is not None:
+                # 结果本来就是「已归档过」而不发回执（notify_already=False）。
+                # 没发过占位消息时（pending is None）这里什么都不做，那正是
+                # 「一条都不发」；发过就必须撤掉，否则它会永远停在「⏳ 归档中…」。
+                await _notify_delete(notify_delete, pending, render(result))
+            else:
+                await settle(pending, render(result))
             if result.status == "failed" and on_network_failure is not None:
                 await on_network_failure(result.detail)
             await _respond(writer, 200, _payload(result))
