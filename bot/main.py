@@ -110,8 +110,10 @@ def _format_result(r: ArchiveResult) -> str:
         if len(r.duplicates) > 3:
             line += f"\n⚠️ 另有 {len(r.duplicates) - 3} 个重复项"
         return line
-    if r.status in ("already", "already_deleted"):
+    if r.status == "already":
         return f"ℹ️ 此前已归档过：{r.canonical_url or r.key}"
+    if r.status == "already_deleted":
+        return f"🚫 此前已判定为不存在、已删除或不可见：{r.key}"
     if r.status == "no_media":
         return f"➖ 该帖无媒体：{r.canonical_url or r.key}"
     if r.status == "deleted":

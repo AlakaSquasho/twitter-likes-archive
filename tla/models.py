@@ -18,6 +18,13 @@ class PostDeleted(Exception):
     """帖子不存在、已删除、作者被封禁或内容不可见，重试无意义。"""
 
 
+class TransientNotFound(PostDeleted):
+    """上游偶发 404（帖子其实可能还在，如 FxTwitter 上游抖动），先重试再定性。
+
+    继承 PostDeleted，重试耗尽后按 PostDeleted 处理，归档侧无需区分。
+    """
+
+
 @dataclass
 class MediaItem:
     index: int          # 在帖子内的位置，0 起

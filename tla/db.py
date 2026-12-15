@@ -177,19 +177,26 @@ def save_archive(
     source_url: str,
     canonical_url: str | None,
     items: list[dict],
+    status: str = "ok",
+    detail: str | None = None,
 ) -> None:
-    """items: [{media_index, file_path, sha256, media_type}]，单事务写入三张表。"""
+    """items: [{media_index, file_path, sha256, media_type}]，单事务写入三张表。
+
+    status 供「部分媒体失败」使用：把已下载条目和 failed 状态一起原子落库，
+    避免先写 ok 再改 failed 之间留下虚假的已归档状态。
+    """
     ts = now_iso()
     with conn:
         conn.execute(
-            """INSERT INTO processed_tweets (tweet_id, source_url, canonical_url, status, updated_at)
-               VALUES (?, ?, ?, 'ok', ?)
+            """INSERT INTO processed_tweets
+               (tweet_id, source_url, canonical_url, status, detail, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(tweet_id) DO UPDATE SET
                    canonical_url = excluded.canonical_url,
-                   status = 'ok',
-                   detail = NULL,
+                   status = excluded.status,
+                   detail = excluded.detail,
                    updated_at = excluded.updated_at""",
-            (key, source_url, canonical_url, ts),
+            (key, source_url, canonical_url, status, detail, ts),
         )
         for it in items:
             conn.execute(

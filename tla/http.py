@@ -13,11 +13,15 @@ from typing import Callable
 import httpx
 
 from .config import HTTP_TIMEOUT, USER_AGENT
-from .models import FetchFailed, PostDeleted
+from .models import FetchFailed, PostDeleted, TransientNotFound
 
 logger = logging.getLogger("tla.http")
 
 RETRY_ATTEMPTS = 3
+# 上游偶发 404 的额外重试：默认重试 2 次，退避 2s、4s。重试耗尽仍 404 才按
+# PostDeleted 定性，避免一次上游抖动就把帖子永久标成已删除（deleted 不再重试）。
+NOT_FOUND_RETRIES = 2
+NOT_FOUND_RETRY_DELAY = 2.0
 # 单次请求的硬性上限。httpx 的 timeout 只覆盖连接/读写各阶段，且是“两次收到
 # 数据之间的间隔”——DNS 解析在独立线程里进行、完全不受其约束。解析卡住或
 # 服务器持续慢速送数据时，await 可以永不返回且不抛异常，表现就是 bot 进程
@@ -33,7 +37,7 @@ def make_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=headers, follow_redirects=True)
 
 
-async def fetch_json(
+async def _fetch_json_with_retry(
     client: httpx.AsyncClient,
     url: str,
     *,
@@ -41,7 +45,7 @@ async def fetch_json(
     what: str,
     params: dict | None = None,
 ) -> dict:
-    """GET url 并解析 JSON；暂时性失败自动重试（指数退避），永久失败立即抛出。"""
+    """常规请求重试：暂时性失败按指数退避重试，永久失败立即抛出。"""
     delay = 2.0
     last_err: Exception = FetchFailed("unreachable")
     for attempt in range(1, RETRY_ATTEMPTS + 1):
@@ -71,3 +75,25 @@ async def fetch_json(
             await asyncio.sleep(delay)
             delay *= 2
     raise last_err
+
+
+async def fetch_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    classify: Classifier,
+    what: str,
+    params: dict | None = None,
+) -> dict:
+    """GET url 并解析 JSON；暂时性失败自动重试，404 偶发误报额外重试。"""
+    for attempt in range(NOT_FOUND_RETRIES + 1):
+        try:
+            return await _fetch_json_with_retry(
+                client, url, classify=classify, what=what, params=params)
+        except TransientNotFound as e:
+            if attempt >= NOT_FOUND_RETRIES:
+                raise PostDeleted(str(e)) from e
+            delay = NOT_FOUND_RETRY_DELAY * (2 ** attempt)
+            logger.warning("%s 返回 404（%s），%.1fs 后重试（第 %d/%d 次）",
+                           what, e, delay, attempt + 1, NOT_FOUND_RETRIES)
+            await asyncio.sleep(delay)

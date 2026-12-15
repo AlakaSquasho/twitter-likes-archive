@@ -10,7 +10,8 @@ import re
 import httpx
 
 from .http import fetch_json
-from .models import FetchFailed, MediaItem, PostDeleted, PostInfo, PostRef
+from .models import (FetchFailed, MediaItem, PostDeleted, PostInfo, PostRef,
+                     TransientNotFound)
 
 SOURCE = "twitter"
 
@@ -64,7 +65,11 @@ def _classify(resp: httpx.Response, data: dict) -> None:
     code = data.get("code")
     if code == 429:
         raise FetchFailed("rate-limited by FxTwitter (429)")
-    if code == 404 or (isinstance(code, int) and 400 <= code < 500):
+    if code == 404:
+        # FxTwitter 上游偶发 404，帖子可能还在；交给 fetch_json 重试后再定性
+        raise TransientNotFound(
+            f"HTTP-ish code {code}: {data.get('message', 'not found')}")
+    if isinstance(code, int) and 400 <= code < 500:
         raise PostDeleted(f"HTTP-ish code {code}: {data.get('message', 'not found')}")
     raise FetchFailed(f"unexpected response code={code} message={data.get('message')!r}")
 

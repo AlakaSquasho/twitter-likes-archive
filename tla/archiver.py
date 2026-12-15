@@ -76,16 +76,26 @@ class ArchiveResult:
 
 
 def _already_result(conn, key: str) -> ArchiveResult | None:
-    """该键已处理完则返回对应的 already 结果，否则 None。"""
+    """该键已处理完则返回对应结果，否则 None。
+
+    只有真正下完媒体并算过哈希的 ok 才回 already；no_media / deleted 原样回报
+    各自状态，不能对用户说「已归档过」——它们没有落盘任何媒体。
+    """
     prev = db.get_processed(conn, key)
     if not prev or prev["status"] not in _DONE_STATUSES:
         return None
+    status = prev["status"]
+    if status == "deleted":
+        return ArchiveResult(
+            key=key, status="already_deleted",
+            canonical_url=prev["canonical_url"],
+            detail=prev["detail"] or "已判定为不存在或已删除，跳过")
+    if status == "no_media":
+        return ArchiveResult(
+            key=key, status="no_media", canonical_url=prev["canonical_url"])
     return ArchiveResult(
-        key=key,
-        status="already_deleted" if prev["status"] == "deleted" else "already",
-        canonical_url=prev["canonical_url"],
-        detail="已归档，跳过",
-    )
+        key=key, status="already", canonical_url=prev["canonical_url"],
+        detail="已归档，跳过")
 
 
 def _share_existing_file(rows, path: Path, media_root: Path) -> str | None:
@@ -216,13 +226,16 @@ async def archive_post(
                 else:
                     dl = await download_media(client, m.url, dest_dir, stem + m.ext)
             except DownloadFailed as e:
-                # 单个媒体失败：已下载的不浪费，记录 failed 以便重跑补齐
+                # 单个媒体失败：已下载的不浪费，但状态必须与已下条目同事务落成
+                # failed——绝不能先写 ok 再补改，否则中途退出会留下虚假归档
+                detail = f"media[{m.index}] {e}"
                 if items:
                     db.save_archive(conn, key=ref.key, source_url=ref.url,
                                     canonical_url=info.canonical_url,
-                                    items=items)
-                db.mark_status(conn, key=ref.key, source_url=ref.url,
-                               status="failed", detail=f"media[{m.index}] {e}")
+                                    items=items, status="failed", detail=detail)
+                else:
+                    db.mark_status(conn, key=ref.key, source_url=ref.url,
+                                   status="failed", detail=detail)
                 return ArchiveResult(
                     key=ref.key, status="failed",
                     canonical_url=info.canonical_url,

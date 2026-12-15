@@ -353,7 +353,8 @@
       if (res.videos) parts.push(res.videos + " 个视频");
       return "✓ 已归档" + (parts.length ? " " + parts.join(" + ") : "");
     }
-    if (status === "already" || status === "already_deleted") return "ℹ️ 此前已归档过";
+    if (status === "already") return "ℹ️ 此前已归档过";
+    if (status === "already_deleted") return "🚫 此前已判定为不存在或已删除";
     if (status === "no_media") return "➖ 该帖无媒体";
     if (status === "deleted") return "🚫 帖子不存在或已删除";
     return "✖ 归档失败";
