@@ -67,7 +67,7 @@ async def run(input_path: Path, limit: int | None, delay: float) -> int:
                 print(f"[{i}/{total}] {ref.key} 意外异常: {e}")
                 continue
 
-            if r.status in ("already", "already_deleted"):
+            if r.status == "already":
                 counts["already"] += 1
             elif r.status in counts:
                 counts[r.status] += 1
@@ -77,7 +77,7 @@ async def run(input_path: Path, limit: int | None, delay: float) -> int:
                 errors.append(f"{ref.key}\tdeleted\t{r.detail}")
 
             flag = {"ok": "✓", "no_media": "-", "deleted": "✗",
-                    "failed": "!", "already": "=", "already_deleted": "="}.get(r.status, "?")
+                    "failed": "!", "already": "="}.get(r.status, "?")
             extra = f" 图{r.photos}+视频{r.videos}" if r.status == "ok" else ""
             dup_note = f" [重复×{len(r.duplicates)}]" if r.duplicates else ""
             print(f"[{i}/{total}] {flag} {ref.key}{extra}{dup_note}"

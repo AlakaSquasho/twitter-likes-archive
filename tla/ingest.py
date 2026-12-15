@@ -176,9 +176,10 @@ def _extract_text(body: bytes) -> str:
 def _payload(r: ArchiveResult) -> dict:
     """把 ArchiveResult 折成给油猴的 JSON。
 
-    retry 是给脚本的「傻瓜开关」：只有 failed 才值得重试；deleted / no_media /
-    already 都是终态，反复重发没有意义（服务端本就幂等，重发只是白跑一趟）。
-    ok 表示「这次请求被正常处理了」，故 deleted 也算 ok——帖子没了不是接口出错。
+    retry 是给脚本的「傻瓜开关」：只有 failed 才值得自动重试；deleted / no_media /
+    already 重发也能得到新结论（deleted 会重新抓取），但脚本为同一次点赞反复
+    重发没有意义。ok 表示「这次请求被正常处理了」，故 deleted 也算 ok——帖子
+    没了不是接口出错。
     """
     return {
         "ok": r.status != "failed",
@@ -274,7 +275,7 @@ async def _placeholder_later(
 
 
 def _log_result(key: str, r: ArchiveResult, elapsed: float) -> None:
-    if r.status in ("ok", "no_media", "already", "already_deleted"):
+    if r.status in ("ok", "no_media", "already"):
         logger.info("ingest：归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
                     key, r.status, r.photos, r.videos, len(r.duplicates), r.new_files,
                     elapsed, f" {r.detail}" if r.detail else "")
@@ -353,12 +354,12 @@ def make_handler(
     header 会作为首行加在本接口发出的每条消息前，好让收件人一眼分出手动转发的
     链接与自动归档的来源。
 
-    默认**每个请求回一条**，包括 already / already_deleted：回执条数对应的是调用方
+    默认**每个请求回一条**，包括 already：回执条数对应的是调用方
    报了「几次归档请求」，不是「服务端归档了几条」。同一次点赞被客户端报来两次
    属于客户端的 bug，该在客户端修（见 userscript 里点击兜底那条），服务端分不清
    它和「用户确实又点了一次赞」，替它静音就会把真话也一起吞掉。
 
-    notify_already=False 则给后者留一个正当出口：结果是 already / already_deleted
+    notify_already=False 则给后者留一个正当出口：结果是 already
    时不回——「我确实又点了一次赞，但不想被它打扰」。只该由调用方按需打开，且只影响
    本接口。静音时若已经发过占位消息，要用 notify_delete 撤掉，故那个开关与它是一对
    （没接撤回回调时会退回照常回执：宁可多发一条，也不留下一条死转圈的消息）。

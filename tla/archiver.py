@@ -22,8 +22,9 @@ from .models import FetchFailed, MediaItem, PostDeleted, PostRef
 
 logger = logging.getLogger("tla.archiver")
 
-# 这些状态视为"已完成"，重跑直接跳过（幂等）
-_DONE_STATUSES = {"ok", "no_media", "deleted"}
+# 这些状态视为"已完成"，重跑直接跳过（幂等）。deleted 不在其中：404 可能是上游
+# 偶发问题，重发链接时应重新检查，不能把之前误判的帖子永久拒之门外。
+_DONE_STATUSES = {"ok", "no_media"}
 
 
 async def _index_photo_phashes(conn, items: list[dict], media_dir: Path) -> None:
@@ -62,7 +63,7 @@ class DuplicateHit:
 @dataclass
 class ArchiveResult:
     key: str
-    status: str  # ok | no_media | deleted | failed | already | already_deleted
+    status: str  # ok | no_media | deleted | failed | already
     canonical_url: str | None = None
     photos: int = 0
     videos: int = 0
@@ -76,20 +77,15 @@ class ArchiveResult:
 
 
 def _already_result(conn, key: str) -> ArchiveResult | None:
-    """该键已处理完则返回对应结果，否则 None。
+    """该键已处理完则返回对应结果，否则 None（deleted / failed 会重新抓取）。
 
-    只有真正下完媒体并算过哈希的 ok 才回 already；no_media / deleted 原样回报
-    各自状态，不能对用户说「已归档过」——它们没有落盘任何媒体。
+    只有真正下完媒体并算过哈希的 ok 才回 already；no_media 原样回报，不能对
+    用户说「已归档过」——它们没有落盘任何媒体。
     """
     prev = db.get_processed(conn, key)
     if not prev or prev["status"] not in _DONE_STATUSES:
         return None
     status = prev["status"]
-    if status == "deleted":
-        return ArchiveResult(
-            key=key, status="already_deleted",
-            canonical_url=prev["canonical_url"],
-            detail=prev["detail"] or "已判定为不存在或已删除，跳过")
     if status == "no_media":
         return ArchiveResult(
             key=key, status="no_media", canonical_url=prev["canonical_url"])

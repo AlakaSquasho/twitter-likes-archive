@@ -112,8 +112,6 @@ def _format_result(r: ArchiveResult) -> str:
         return line
     if r.status == "already":
         return f"ℹ️ 此前已归档过：{r.canonical_url or r.key}"
-    if r.status == "already_deleted":
-        return f"🚫 此前已判定为不存在、已删除或不可见：{r.key}"
     if r.status == "no_media":
         return f"➖ 该帖无媒体：{r.canonical_url or r.key}"
     if r.status == "deleted":
@@ -442,7 +440,7 @@ def _make_handler(lock: asyncio.Lock):
                     elapsed = time.monotonic() - t0
                     if r.status == "failed":
                         await _maybe_reset_client(app, r.detail)
-                    if r.status in ("ok", "no_media", "already", "already_deleted"):
+                    if r.status in ("ok", "no_media", "already"):
                         logger.info("归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
                                     ref.key, r.status, r.photos, r.videos,
                                     len(r.duplicates), r.new_files, elapsed,
