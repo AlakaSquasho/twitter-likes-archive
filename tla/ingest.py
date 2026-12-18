@@ -157,7 +157,7 @@ def _check_token(req: _Request, token: str) -> None:
         raise _Reject(401, "unauthorized", False, "token 不匹配")
 
 
-def _extract_text(body: bytes) -> str:
+def _extract_request(body: bytes) -> tuple[str, Optional[str]]:
     try:
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as e:
@@ -166,11 +166,20 @@ def _extract_text(body: bytes) -> str:
         raise _Reject(400, "bad_request", False, "请求体必须是 JSON 对象")
     # 接受 text / url / id 三种键：油猴发 text（链接或裸推文 ID），手敲 curl 时
     # 哪种顺手都行
+    text = None
     for key in ("text", "url", "id"):
         value = data.get(key)
         if isinstance(value, str) and value.strip():
-            return value.strip()
-    raise _Reject(400, "bad_request", False, "缺少 text / url / id 字段")
+            text = value.strip()
+            break
+    if text is None:
+        raise _Reject(400, "bad_request", False, "缺少 text / url / id 字段")
+    op = data.get("op")
+    if op is None or op == "":
+        return text, None
+    if not isinstance(op, str) or len(op.strip()) > 128:
+        raise _Reject(400, "bad_request", False, "op 必须是 1~128 字符的字符串")
+    return text, op.strip()
 
 
 def _payload(r: ArchiveResult) -> dict:
@@ -283,6 +292,72 @@ async def _archive_locked(
     return r
 
 
+OP_CACHE_TTL = 3600.0
+OP_CACHE_MAX = 500
+
+
+@dataclass
+class _OpEntry:
+    op: str
+    future: asyncio.Future
+    result: Optional[ArchiveResult] = None
+    finished_at: float = 0.0
+
+
+class _OpRegistry:
+    """按客户端操作 ID 合并重复投递。
+
+    一次点赞只应归档一次、只回一条消息；但同一个操作因响应丢失而重发时，客户端
+    会带同一个 op。失败结果不缓存（下次重试要真的重新抓），成功/终态结果在同一次
+    操作内直接复用。没有 op 的旧请求维持原语义，每个请求照常处理。
+    """
+
+    def __init__(self) -> None:
+        self._items: dict[str, _OpEntry] = {}
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        for key, entry in list(self._items.items()):
+            if entry.future.done() and now - entry.finished_at > OP_CACHE_TTL:
+                self._items.pop(key, None)
+        while len(self._items) >= OP_CACHE_MAX:
+            done_key = next(
+                (k for k, e in self._items.items() if e.future.done()), None)
+            if done_key is None:
+                break
+            self._items.pop(done_key, None)
+
+    def acquire(self, op: str):
+        """返回 (entry, 是否由本次请求执行, 已缓存的结果)。"""
+        self._prune()
+        entry = self._items.get(op)
+        if entry is not None:
+            return entry, False, (entry.result if entry.future.done() else None)
+        entry = _OpEntry(
+            op=op, future=asyncio.get_running_loop().create_future())
+        self._items[op] = entry
+        return entry, True, None
+
+    def resolve(self, entry: _OpEntry, result: Optional[ArchiveResult]) -> None:
+        entry.result = result
+        entry.finished_at = time.monotonic()
+        if not entry.future.done():
+            entry.future.set_result(result)
+        # 只缓存确定结果；失败/忙/异常要让下一次重试真正重新执行
+        if result is None or result.status == "failed":
+            self._items.pop(entry.op, None)
+
+    def abort(self, entry: _OpEntry) -> None:
+        entry.result = None
+        entry.finished_at = time.monotonic()
+        if not entry.future.done():
+            entry.future.set_result(None)
+        self._items.pop(entry.op, None)
+
+    async def wait(self, entry: _OpEntry) -> Optional[ArchiveResult]:
+        return await asyncio.shield(entry.future)
+
+
 def make_handler(
     *,
     conn,
@@ -319,6 +394,8 @@ def make_handler(
    本接口。静音时若已经发过占位消息，要用 notify_delete 撤掉，故那个开关与它是一对
    （没接撤回回调时会退回照常回执：宁可多发一条，也不留下一条死转圈的消息）。
     """
+
+    ops = _OpRegistry()
 
     def titled(text: str) -> str:
         return f"{header}\n{text}" if header else text
@@ -364,12 +441,34 @@ def make_handler(
             if req.method != "POST":
                 raise _Reject(405, "method_not_allowed", False, "只接受 POST")
 
-            text = _extract_text(req.body)
+            text, op = _extract_request(req.body)
             ref = extract_one(text)
             if ref is None:
                 raise _Reject(400, "invalid_link", False,
                               f"无法解析出支持的帖子链接: {text[:200]!r}")
-            logger.info("ingest：归档请求 remote=%s key=%s", peer, ref.key)
+            logger.info("ingest：归档请求 remote=%s key=%s%s", peer, ref.key,
+                        f" op={op}" if op else "")
+
+            entry: Optional[_OpEntry] = None
+            owner = True
+            if op:
+                entry, owner, cached = ops.acquire(op)
+                if not owner and cached is not None:
+                    logger.info("ingest：op=%s 已处理过，直接返回缓存结果 key=%s",
+                                op, ref.key)
+                    await _respond(writer, 200, _payload(cached))
+                    return
+            if not owner:
+                # 同一个操作正在归档：等它的结果，不重复抓取也不重复发回执
+                result = await ops.wait(entry)
+                logger.info("ingest：op=%s 重复投递，复用进行中的结果 key=%s",
+                            op, ref.key)
+                if result is None:
+                    raise _Reject(503, "busy", True, "等待归档锁超时")
+                if result.status == "failed" and on_network_failure is not None:
+                    await on_network_failure(result.detail)
+                await _respond(writer, 200, _payload(result))
+                return
 
             # 进度与占位消息由展示任务负责；归档本身不等 Telegram 发送完成。
             # 短任务仍遵守 PLACEHOLDER_DELAY：完成得快就只发最终结果。
@@ -377,10 +476,17 @@ def make_handler(
             if notify_send is not None and notify_edit is not None:
                 reporter = ProgressReporter()
                 presenter = make_presenter(reporter)
-            result = await _archive_locked(
-                lock, get_client(), conn, ref,
-                archive_timeout=archive_timeout, lock_wait=lock_wait,
-                reporter=reporter)
+            try:
+                result = await _archive_locked(
+                    lock, get_client(), conn, ref,
+                    archive_timeout=archive_timeout, lock_wait=lock_wait,
+                    reporter=reporter)
+            except BaseException:
+                if entry is not None:
+                    ops.abort(entry)
+                raise
+            if entry is not None:
+                ops.resolve(entry, result)
 
             if presenter is not None:
                 if result is None:

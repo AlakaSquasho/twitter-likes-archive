@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         点赞自动归档 · twitter-likes-archive
 // @namespace    tla
-// @version      1.1.0
+// @version      1.2.0
 // @description  在 x.com 点赞时把该帖子发给本地归档服务，并显示归档结果
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -26,7 +26,7 @@
   "use strict";
 
   const KEY_CFG = "tla_cfg";          // { base, token }
-  const KEY_QUEUE = "tla_queue";      // [{ id, tries, nextAt }]
+  const KEY_QUEUE = "tla_queue";      // [{ id, op, tries, nextAt }]
   // { <推文ID>: 时间戳 }：本机记下「归档过的帖子」，只为徽章上的计数。
   // 刻意不拿它挡重复提交——点赞→取消→再点赞应当立刻照常走一遍，
   // 否则测试时得等窗口过期才知道有没有生效。
@@ -50,6 +50,7 @@
   const REQUEST_TIMEOUT_MS = 600000;
   const HISTORY_MAX = 20;
   const LIKE_OP = "FavoriteTweet";    // 只认这个 operation 名，不硬编码 queryId
+  const UNLIKE_OP = "UnfavoriteTweet";
 
   // unsafeWindow 才能改到页面自身的 fetch/XHR；只改沙箱里的 window 是无效的
   const win = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
@@ -108,6 +109,19 @@
   // 主路径（拦截 FavoriteTweet 请求）报了赞的时间。点击兜底用它判断
   // 「这次点击是不是已经被主路径处理过了」，从而不重复发第二条请求。
   let lastHookLikeAt = 0;
+
+  // 本页面会话里已经为哪些帖子报过「点赞」。同一次点赞可能被多个信号重复发现，
+  // 只有在明确观察到取消赞之后才允许再次提交，否则取消→再点赞的测试会受影响。
+  const reportedLikes = new Set();
+  let opSeq = 0;
+
+  // 一次点赞动作的操作 ID。队列里的自动重试会复用同一个 ID，服务端据此识别
+  // 「响应丢了，客户端又送了一遍」，不会重复归档或重复发回执。
+  function newOp() {
+    opSeq += 1;
+    return "op-" + Date.now().toString(36) + "-" + opSeq + "-"
+      + Math.random().toString(36).slice(2, 8);
+  }
 
   function pushHistory(entry) {
     const history = readJSON(KEY_HISTORY, []);
@@ -487,7 +501,8 @@
 
   // ---------- 发送与重试队列 ----------
 
-  function send(id, callback) {
+  function send(item, callback) {
+    const id = item.id;
     const cfg = getCfg();
     if (!cfg.base || !cfg.token) {
       callback({ ok: false, error: "unconfigured", retry: false });
@@ -502,7 +517,10 @@
         "Content-Type": "application/json",
         "Authorization": "Bearer " + cfg.token,
       },
-      data: JSON.stringify({ text: "https://x.com/i/web/status/" + id }),
+      data: JSON.stringify({
+        text: "https://x.com/i/web/status/" + id,
+        op: item.op || "",
+      }),
       timeout: REQUEST_TIMEOUT_MS,
       onload: function (resp) {
         let data = null;
@@ -547,7 +565,11 @@
     if (pos < 0) return;   // 别的标签页已经处理掉了
 
     if (res && res.retry === false) {
-      q.splice(pos, 1);
+      // 一次点赞可能被重复检测成多条队列项：拿到终态后把它们一起清掉，
+      // 否则残留项会接着把同一条帖子再归档（已经成功后再收到 already）。
+      for (let i = q.length - 1; i >= 0; i--) {
+        if (q[i].id === id) q.splice(i, 1);
+      }
       const text = describe(res);
       if (res.status) {
         // 拿到的是真正的归档结论（ok / already / no_media / deleted）
@@ -608,12 +630,16 @@
     }
 
     const item = queue[index];
+    if (!item.op) {
+      item.op = newOp();
+      setQueue(queue);
+    }
     sending = true;
     sendingId = item.id;
     sendStartedAt = Date.now();
     render();
 
-    send(item.id, function (res) {
+    send(item, function (res) {
       if (sendingId !== item.id) return;   // 已被看门狗接管，别再重复结算
       sending = false;
       sendingId = null;
@@ -629,21 +655,30 @@
     onLiked(id);
   }
 
+  function onUnlikedDetected(id) {
+    reportedLikes.delete(id);
+  }
+
   function onLiked(id) {
     if (!/^\d+$/.test(id)) return;
     if (!configured()) {
       toast("尚未配置归档服务（点右下角徽章）");
       return;
     }
+    if (reportedLikes.has(id)) return;   // 同一次点赞被重复发现，别当成新点赞
     const queue = getQueue();
     for (let i = 0; i < queue.length; i++) {
-      if (queue[i].id === id) return;   // 已在队列里，别重复排
+      if (queue[i].id === id) {
+        reportedLikes.add(id);
+        return;   // 已在队列里，别重复排
+      }
     }
     if (queue.length >= MAX_QUEUE) {
       toast("✖ 待发队列已满，本条丢弃");
       return;
     }
-    queue.push({ id: id, tries: 0, nextAt: Date.now() });
+    queue.push({ id: id, op: newOp(), tries: 0, nextAt: Date.now() });
+    reportedLikes.add(id);
     setQueue(queue);
     render();
     pump();
@@ -693,14 +728,17 @@
         /* 拿不到就算了，还有点击降级路径兜着 */
       }
       const promise = original.apply(this, arguments);
-      if (body && opNameOf(url) === LIKE_OP) {
+      const op = opNameOf(url);
+      if (body && (op === LIKE_OP || op === UNLIKE_OP)) {
         const id = tweetIdFromBody(body);
         if (id) {
           promise.then(function (resp) {
             if (!resp || !resp.ok) return;
             // clone 一份来读，不能消费掉页面自己要读的那个 body
             resp.clone().json().then(function (data) {
-              if (responseIsOk(data)) onLikedDetected(id);
+              if (!responseIsOk(data)) return;
+              if (op === LIKE_OP) onLikedDetected(id);
+              else onUnlikedDetected(id);
             }).catch(function () { /* 响应不是 JSON：忽略 */ });
           }).catch(function () { /* 请求本身失败：忽略 */ });
         }
@@ -724,7 +762,8 @@
 
     XHR.prototype.send = function (body) {
       try {
-        if (opNameOf(this.__tlaUrl || "") === LIKE_OP) {
+        const op = opNameOf(this.__tlaUrl || "");
+        if (op === LIKE_OP || op === UNLIKE_OP) {
           const id = tweetIdFromBody(body);
           if (id) {
             this.addEventListener("load", function () {
@@ -735,7 +774,9 @@
               } catch (e) {
                 data = null;
               }
-              if (responseIsOk(data)) onLikedDetected(id);
+              if (!responseIsOk(data)) return;
+              if (op === LIKE_OP) onLikedDetected(id);
+              else onUnlikedDetected(id);
             });
           }
         }
@@ -784,8 +825,12 @@
           if (!node || typeof node.getAttribute !== "function") continue;
           const testId = node.getAttribute("data-testid");
           if (testId !== "like" && testId !== "unlike") continue;
-          // 按钮在「未点赞」时叫 like，点它就是点赞；unlike 是取消赞，不归档
-          if (testId === "like") {
+          // 按钮在「未点赞」时叫 like，点它就是点赞；unlike 是取消赞，不归档，
+          // 但要把「已报过」状态清掉，这样取消后再点赞能立刻再提交。
+          if (testId === "unlike") {
+            const id = tweetIdFromNode(node);
+            if (id) onUnlikedDetected(id);
+          } else if (testId === "like") {
             const id = tweetIdFromNode(node);
             const clickedAt = Date.now();
             if (id) {
