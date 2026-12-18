@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable, Optional
 from .archiver import ArchiveResult, archive_post
 from .config import INGEST_MAX_BODY
 from .models import PostRef
+from .progress import ProgressReporter, StatusPresenter, format_progress
 from .sources import extract_one
 
 logger = logging.getLogger("tla.ingest")
@@ -47,9 +48,8 @@ PLACEHOLDER_DELAY = 3.0
 NotifySend = Callable[[str], Awaitable[Any]]
 # 把上面的句柄编辑成最终文本
 NotifyEdit = Callable[[Any, str], Awaitable[None]]
-# 撤回句柄对应的消息。第二个参数是 **撤回失败时的退路文本**（不是要发出去的内容）——
-# 撤不掉时改用它把那条消息编辑成结果，免得留下一条永远停在「⏳ 归档中…」的死消息。
-NotifyDelete = Callable[[Any, str], Awaitable[None]]
+# 撤回句柄对应的消息；失败时由 StatusPresenter 改为写入最终结果。
+NotifyDelete = Callable[[Any], Awaitable[None]]
 # 归档失败时的回调，由调用方决定什么算网络故障、要不要重建连接池。
 # 注意这些别名是**普通赋值**、会在导入时立即求值——`from __future__ import
 # annotations` 只对注解生效，管不到这里。故不能用 `str | None` 那种写法
@@ -225,55 +225,6 @@ async def _safe_close(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def _notify(send: NotifySend | None, text: str) -> Any:
-    if send is None:
-        return None
-    try:
-        return await send(text)
-    except Exception as e:
-        # 回执是附带功能，发不出去绝不能影响归档本身
-        logger.error("ingest：发送占位消息失败: %s", e)
-        return None
-
-
-async def _notify_edit(edit: NotifyEdit | None, pending: Any, text: str) -> None:
-    if edit is None or pending is None:
-        return
-    try:
-        await edit(pending, text)
-    except Exception as e:
-        logger.error("ingest：编辑回执失败: %s", e)
-
-
-async def _notify_delete(
-    delete: NotifyDelete | None, pending: Any, fallback_text: str,
-) -> None:
-    """撤回 pending 那条消息；撤不掉由调用方接的回调自己退路（见 NotifyDelete）。
-
-    pending 为 None 表示压根没发过消息——这里什么都不做，那正是「一条都不发」。
-    """
-    if delete is None or pending is None:
-        return
-    try:
-        await delete(pending, fallback_text)
-    except Exception as e:
-        logger.error("ingest：撤回占位消息失败: %s", e)
-
-
-async def _placeholder_later(
-    send: NotifySend | None,
-    finished: asyncio.Event,
-    text: str,
-    delay: float,
-) -> Any:
-    """归档先完成就不发占位消息，到点还在跑才发一条（返回句柄供稍后编辑/撤回）。"""
-    try:
-        await asyncio.wait_for(finished.wait(), timeout=delay)
-    except asyncio.TimeoutError:
-        return await _notify(send, text)
-    return None
-
-
 def _log_result(key: str, r: ArchiveResult, elapsed: float) -> None:
     if r.status in ("ok", "no_media", "already"):
         logger.info("ingest：归档 %s -> %s 图=%d 视频=%d 重复=%d 新文件=%d 耗时%.1fs%s",
@@ -294,6 +245,7 @@ async def _archive_locked(
     *,
     archive_timeout: float,
     lock_wait: float,
+    reporter: Optional[ProgressReporter] = None,
 ) -> ArchiveResult | None:
     """抢到归档锁后归档一条。抢不到锁返回 None，由调用方回 503。
 
@@ -310,7 +262,10 @@ async def _archive_locked(
         t0 = time.monotonic()
         try:
             r = await asyncio.wait_for(
-                archive_post(client, conn, ref), timeout=archive_timeout)
+                archive_post(
+                    client, conn, ref,
+                    on_progress=reporter.report if reporter is not None else None),
+                timeout=archive_timeout)
         except asyncio.TimeoutError:
             r = ArchiveResult(
                 key=ref.key, status="failed",
@@ -371,15 +326,26 @@ def make_handler(
     def render(r: ArchiveResult) -> str:
         return titled(format_result(r) if format_result else f"{r.status}: {r.key}")
 
-    async def settle(pending: Any, text: str) -> None:
-        """把结果送到收件人：发过占位就原地编辑，没发过（归档够快）就现在发。"""
-        if pending is None:
-            await _notify(notify_send, text)
-        else:
-            await _notify_edit(notify_edit, pending, text)
+    def make_presenter(reporter: ProgressReporter) -> Optional[StatusPresenter]:
+        if notify_send is None or notify_edit is None:
+            return None
+        presenter = StatusPresenter(
+            reporter,
+            send=notify_send,
+            edit=notify_edit,
+            delete=notify_delete,
+            initial_text=titled("⏳ 归档中…"),
+            placeholder_delay=placeholder_delay,
+            format_event=lambda e: titled(format_progress(e)),
+            label="ingest 回执",
+        )
+        presenter.start()
+        return presenter
 
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = _peer_of(writer)
+        presenter: Optional[StatusPresenter] = None
+        presenter_done = False
         try:
             req = await _read_request(reader, max_body)
             logger.info("ingest：请求 remote=%s method=%s path=%s",
@@ -405,33 +371,31 @@ def make_handler(
                               f"无法解析出支持的帖子链接: {text[:200]!r}")
             logger.info("ingest：归档请求 remote=%s key=%s", peer, ref.key)
 
-            # 占位消息不立刻发（见 PLACEHOLDER_DELAY）：短平快的归档直接出结果，
-            # 只有长视频这类才先发一条「⏳」让人知道在跑。
-            finished = asyncio.Event()
-            placeholder = asyncio.create_task(_placeholder_later(
-                notify_send, finished, titled("⏳ 归档中…"), placeholder_delay))
-            try:
-                result = await _archive_locked(
-                    lock, get_client(), conn, ref,
-                    archive_timeout=archive_timeout, lock_wait=lock_wait)
-            finally:
-                finished.set()
-                # 必须 await 到它：它可能已经发出了一条占位消息，不拿到句柄就
-                # 没人能把它编辑成结果，那条消息会永远停在「⏳ 归档中…」
-                pending = await placeholder
+            # 进度与占位消息由展示任务负责；归档本身不等 Telegram 发送完成。
+            # 短任务仍遵守 PLACEHOLDER_DELAY：完成得快就只发最终结果。
+            reporter: Optional[ProgressReporter] = None
+            if notify_send is not None and notify_edit is not None:
+                reporter = ProgressReporter()
+                presenter = make_presenter(reporter)
+            result = await _archive_locked(
+                lock, get_client(), conn, ref,
+                archive_timeout=archive_timeout, lock_wait=lock_wait,
+                reporter=reporter)
+
+            if presenter is not None:
+                if result is None:
+                    presenter.finish(
+                        titled("⏳ 上一条还在处理中，本条已放弃；稍后重试即可"))
+                else:
+                    suppress = (
+                        not notify_already and result.done_before
+                        and notify_delete is not None)
+                    presenter.finish(render(result), discard=suppress)
+                presenter_done = True
 
             if result is None:
-                await settle(pending, titled(
-                    "⏳ 上一条还在处理中，本条已放弃；稍后重试即可"))
                 raise _Reject(503, "busy", True, "等待归档锁超时")
 
-            if not notify_already and result.done_before and notify_delete is not None:
-                # 结果本来就是「已归档过」而不发回执（notify_already=False）。
-                # 没发过占位消息时（pending is None）这里什么都不做，那正是
-                # 「一条都不发」；发过就必须撤掉，否则它会永远停在「⏳ 归档中…」。
-                await _notify_delete(notify_delete, pending, render(result))
-            else:
-                await settle(pending, render(result))
             if result.status == "failed" and on_network_failure is not None:
                 await on_network_failure(result.detail)
             await _respond(writer, 200, _payload(result))
@@ -447,6 +411,9 @@ def make_handler(
         except Exception:
             # 兜住一切：未捕获的异常会被 asyncio 记成「未处理任务异常」，刷屏且难查
             logger.exception("ingest：处理请求发生意外异常 remote=%s", peer)
+            if presenter is not None and not presenter_done:
+                presenter.finish(titled("❌ 处理出错，请稍后重试"))
+                presenter_done = True
             await _respond(writer, 500,
                            {"ok": False, "error": "internal", "retry": True})
         finally:

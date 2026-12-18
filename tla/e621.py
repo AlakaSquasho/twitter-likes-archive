@@ -11,11 +11,14 @@ post.file.url 就是原图/原视频直链。
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 import httpx
 
 from .http import fetch_json
 from .models import FetchFailed, MediaItem, PostDeleted, PostInfo, PostRef
+
+from .progress import ProgressCallback
 
 SOURCE = "e621"
 
@@ -52,9 +55,17 @@ def _classify(resp: httpx.Response, data: dict) -> None:
     raise FetchFailed(f"e621 HTTP {resp.status_code}: {reason}")
 
 
-async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:
-    data = await fetch_json(client, f"{API_BASE}/{ref.arg}.json",
-                            classify=_classify, what=f"抓取 {ref.key}")
+async def fetch(
+    client: httpx.AsyncClient,
+    ref: PostRef,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+) -> PostInfo:
+    data = await fetch_json(
+        client, f"{API_BASE}/{ref.arg}.json",
+        classify=_classify, what=f"抓取 {ref.key}",
+        on_progress=on_progress,
+    )
     post = data["post"]
     if (post.get("flags") or {}).get("deleted"):
         raise PostDeleted("e621 帖子已删除")

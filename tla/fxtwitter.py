@@ -6,12 +6,14 @@ Twitter 的库内键沿用裸数字 ID（与历史数据一致），故 PostRef.
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 import httpx
 
 from .http import fetch_json
 from .models import (FetchFailed, MediaItem, PostDeleted, PostInfo, PostRef,
                      TransientNotFound)
+from .progress import ProgressCallback
 
 SOURCE = "twitter"
 
@@ -102,10 +104,16 @@ def parse_response(data: dict, fallback_id: str) -> PostInfo:
                     is_repost=bool(tweet.get("reposted_by")))
 
 
-async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:
+async def fetch(
+    client: httpx.AsyncClient,
+    ref: PostRef,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+) -> PostInfo:
     """获取帖子元数据。暂时性失败自动重试；已删除等永久失败立即抛出。"""
     data = await fetch_json(
         client, f"{API_BASE}/{ref.arg}",
         classify=_classify, what=f"抓取 {ref.key}",
+        on_progress=on_progress,
     )
     return parse_response(data, ref.arg)

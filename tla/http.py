@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable
+from typing import Callable, Optional
 
 import httpx
 
 from .config import HTTP_TIMEOUT, USER_AGENT
 from .models import FetchFailed, PostDeleted, TransientNotFound
+from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("tla.http")
 
@@ -37,13 +38,42 @@ def make_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=headers, follow_redirects=True)
 
 
+def _report(on_progress: Optional[ProgressCallback], event: ProgressEvent) -> None:
+    if on_progress is not None:
+        try:
+            on_progress(event)
+        except Exception:
+            logger.exception("上报抓取进度失败（不影响请求）")
+
+
+def _response_summary(resp: httpx.Response, body_preview: str = "") -> str:
+    """失败时留下可区分的上游信息，不把整份响应或请求头写进日志。"""
+    parts = [f"HTTP {resp.status_code}"]
+    ctype = resp.headers.get("content-type")
+    if ctype:
+        parts.append(ctype.split(";", 1)[0][:60])
+    for name in ("cf-cache-status", "age", "retry-after"):
+        value = resp.headers.get(name)
+        if value:
+            parts.append(f"{name}={value[:30]}")
+    if body_preview:
+        parts.append("body=" + " ".join(body_preview.split())[:160])
+    return "; ".join(parts)
+
+
+def _attach_summary(exc: Exception, resp: httpx.Response) -> None:
+    if hasattr(exc, "response_summary") and not exc.response_summary:
+        exc.response_summary = _response_summary(resp)
+
+
 async def _fetch_json_with_retry(
     client: httpx.AsyncClient,
     url: str,
     *,
     classify: Classifier,
     what: str,
-    params: dict | None = None,
+    params: Optional[dict] = None,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> dict:
     """常规请求重试：暂时性失败按指数退避重试，永久失败立即抛出。"""
     delay = 2.0
@@ -60,9 +90,17 @@ async def _fetch_json_with_retry(
             try:
                 data = resp.json()
             except ValueError as e:
+                text = resp.text
+                preview = text[:200] if text else ""
                 raise FetchFailed(
-                    f"non-JSON response (HTTP {resp.status_code})") from e
-            classify(resp, data)
+                    f"non-JSON response (HTTP {resp.status_code})",
+                    response_summary=_response_summary(resp, preview),
+                ) from e
+            try:
+                classify(resp, data)
+            except (FetchFailed, PostDeleted) as e:
+                _attach_summary(e, resp)
+                raise
             return data
         except PostDeleted:
             raise
@@ -72,6 +110,9 @@ async def _fetch_json_with_retry(
             last_err = FetchFailed(f"{type(e).__name__}: {e}")
         if attempt < RETRY_ATTEMPTS:
             logger.warning("%s 失败（%s），%.1fs 后重试", what, last_err, delay)
+            _report(on_progress, ProgressEvent(
+                stage="fetch_retry", what=what, detail=str(last_err),
+                attempt=attempt, attempts=RETRY_ATTEMPTS, delay=delay))
             await asyncio.sleep(delay)
             delay *= 2
     raise last_err
@@ -83,17 +124,23 @@ async def fetch_json(
     *,
     classify: Classifier,
     what: str,
-    params: dict | None = None,
+    params: Optional[dict] = None,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> dict:
     """GET url 并解析 JSON；暂时性失败自动重试，404 偶发误报额外重试。"""
     for attempt in range(NOT_FOUND_RETRIES + 1):
         try:
             return await _fetch_json_with_retry(
-                client, url, classify=classify, what=what, params=params)
+                client, url, classify=classify, what=what, params=params,
+                on_progress=on_progress)
         except TransientNotFound as e:
             if attempt >= NOT_FOUND_RETRIES:
-                raise PostDeleted(str(e)) from e
+                raise PostDeleted(
+                    str(e), response_summary=e.response_summary) from e
             delay = NOT_FOUND_RETRY_DELAY * (2 ** attempt)
             logger.warning("%s 返回 404（%s），%.1fs 后重试（第 %d/%d 次）",
                            what, e, delay, attempt + 1, NOT_FOUND_RETRIES)
+            _report(on_progress, ProgressEvent(
+                stage="fetch_404_retry", what=what, detail=str(e),
+                attempt=attempt + 1, attempts=NOT_FOUND_RETRIES, delay=delay))
             await asyncio.sleep(delay)

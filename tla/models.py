@@ -13,9 +13,17 @@ from dataclasses import dataclass
 class FetchFailed(Exception):
     """暂时性失败（网络 / 限流 / 未知响应），可重试。"""
 
+    def __init__(self, message: str = "", response_summary: str = "") -> None:
+        super().__init__(message)
+        self.response_summary = response_summary
+
 
 class PostDeleted(Exception):
     """帖子不存在、已删除、作者被封禁或内容不可见，重试无意义。"""
+
+    def __init__(self, message: str = "", response_summary: str = "") -> None:
+        super().__init__(message)
+        self.response_summary = response_summary
 
 
 class TransientNotFound(PostDeleted):

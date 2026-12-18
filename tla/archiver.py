@@ -7,6 +7,7 @@ import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 import httpx
 
@@ -19,12 +20,27 @@ from .downloader import (
     download_media,
 )
 from .models import FetchFailed, MediaItem, PostDeleted, PostRef
+from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("tla.archiver")
 
 # 这些状态视为"已完成"，重跑直接跳过（幂等）。deleted 不在其中：404 可能是上游
 # 偶发问题，重发链接时应重新检查，不能把之前误判的帖子永久拒之门外。
 _DONE_STATUSES = {"ok", "no_media"}
+
+
+def _report(on_progress: Optional[ProgressCallback], event: ProgressEvent) -> None:
+    if on_progress is not None:
+        try:
+            on_progress(event)
+        except Exception:
+            logger.exception("上报归档进度失败（不影响归档）")
+
+
+def _error_detail(exc: Exception) -> str:
+    detail = str(exc)
+    summary = getattr(exc, "response_summary", "")
+    return f"{detail}（{summary}）" if summary else detail
 
 
 async def _index_photo_phashes(conn, items: list[dict], media_dir: Path) -> None:
@@ -135,6 +151,7 @@ async def archive_post(
     target: PostRef | str,
     *,
     media_dir: Path = MEDIA_DIR,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> ArchiveResult:
     """归档一条帖子。target 可以是 PostRef，也可以是一段含链接的文本。"""
     if isinstance(target, str):
@@ -151,20 +168,23 @@ async def archive_post(
         return hit
 
     try:
-        info = await sources.fetch(client, ref)
+        info = await sources.fetch(client, ref, on_progress=on_progress)
     except PostDeleted as e:
+        detail = _error_detail(e)
         db.mark_status(conn, key=ref.key, source_url=ref.url,
-                       status="deleted", detail=str(e))
-        return ArchiveResult(key=ref.key, status="deleted", detail=str(e))
+                       status="deleted", detail=detail)
+        return ArchiveResult(key=ref.key, status="deleted", detail=detail)
     except FetchFailed as e:
+        detail = _error_detail(e)
         db.mark_status(conn, key=ref.key, source_url=ref.url,
-                       status="failed", detail=str(e))
-        return ArchiveResult(key=ref.key, status="failed", detail=str(e))
+                       status="failed", detail=detail)
+        return ArchiveResult(key=ref.key, status="failed", detail=detail)
     except httpx.HTTPError as e:
         detail = f"{type(e).__name__}: {e}"
         db.mark_status(conn, key=ref.key, source_url=ref.url,
                        status="failed", detail=detail)
         return ArchiveResult(key=ref.key, status="failed", detail=detail)
+    _report(on_progress, ProgressEvent(stage="fetch_ok", what=f"抓取 {ref.key}"))
 
     # 转发帖：请求的 key 是「转发」的 id，内容却是被转发的原帖的。
     # 若照请求的 id 入库，同一份媒体会以两个 key 各落一份、库里多一条重复记录、
@@ -216,11 +236,16 @@ async def archive_post(
             digest, rel_path = cached["sha256"], cached["file_path"]
         else:
             stem = ref.stem if total == 1 else f"{ref.stem}_{m.index + 1}"
+            _report(on_progress, ProgressEvent(
+                stage="download_start", what=f"媒体 {m.index + 1}/{total}"))
             try:
                 if m.hls:
-                    dl = await download_hls(client, m.url, dest_dir, stem)
+                    dl = await download_hls(
+                        client, m.url, dest_dir, stem, on_progress=on_progress)
                 else:
-                    dl = await download_media(client, m.url, dest_dir, stem + m.ext)
+                    dl = await download_media(
+                        client, m.url, dest_dir, stem + m.ext,
+                        on_progress=on_progress)
             except DownloadFailed as e:
                 # 单个媒体失败：已下载的不浪费，但状态必须与已下条目同事务落成
                 # failed——绝不能先写 ok 再补改，否则中途退出会留下虚假归档

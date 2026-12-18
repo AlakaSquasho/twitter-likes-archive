@@ -12,12 +12,14 @@ PDS 地址从 DID 文档里查，按 DID 缓存，故每条帖子至多多一次
 from __future__ import annotations
 
 import re
+from typing import Optional
 from urllib.parse import quote
 
 import httpx
 
 from .http import fetch_json
 from .models import FetchFailed, MediaItem, PostDeleted, PostInfo, PostRef
+from .progress import ProgressCallback
 
 SOURCE = "bluesky"
 
@@ -61,7 +63,10 @@ def find_all(text: str) -> list[tuple[int, PostRef]]:
     return out
 
 
-async def _resolve_pds(client: httpx.AsyncClient, did: str) -> str:
+async def _resolve_pds(
+    client: httpx.AsyncClient, did: str,
+    on_progress: Optional[ProgressCallback] = None,
+) -> str:
     """查 DID 文档，取出该账号 PDS 的地址。"""
 
     def _classify(resp: httpx.Response, data: dict) -> None:
@@ -75,7 +80,8 @@ async def _resolve_pds(client: httpx.AsyncClient, did: str) -> str:
         doc_url = f"{PLC_DIRECTORY}/{quote(did, safe='')}"
 
     data = await fetch_json(client, doc_url, classify=_classify,
-                            what=f"解析 {did} 的 PDS")
+                            what=f"解析 {did} 的 PDS",
+                            on_progress=on_progress)
     for svc in data.get("service") or []:
         if svc.get("id") == "#atproto_pds" and svc.get("serviceEndpoint"):
             endpoint = str(svc["serviceEndpoint"]).rstrip("/")
@@ -136,11 +142,17 @@ def _classify_thread(resp: httpx.Response, data: dict) -> None:
     raise FetchFailed(f"unexpected response HTTP {resp.status_code}: {data}")
 
 
-async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:
+async def fetch(
+    client: httpx.AsyncClient,
+    ref: PostRef,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+) -> PostInfo:
     data = await fetch_json(
         client, f"{API_BASE}/app.bsky.feed.getPostThread",
         params={"uri": ref.arg, "depth": "0"},
         classify=_classify_thread, what=f"抓取 {ref.key}",
+        on_progress=on_progress,
     )
     post = data["thread"]["post"]
     author = post.get("author") or {}
@@ -157,7 +169,7 @@ async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:
     vtype = str(view.get("$type", ""))
     if vtype.endswith("images#view"):
         specs = _image_specs(view, record)
-        pds = (await _resolve_pds(client, did)
+        pds = (await _resolve_pds(client, did, on_progress=on_progress)
                if did and any(s[0] for s in specs) else None)
         for cid, mime, fallback in specs:
             mime = mime or ""

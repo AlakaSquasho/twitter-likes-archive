@@ -13,12 +13,13 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Optional
 from urllib.parse import urljoin
 
 import httpx
 
 from .config import HTTP_TIMEOUT
+from .progress import ProgressCallback, ProgressEvent
 
 logger = logging.getLogger("tla.downloader")
 
@@ -167,6 +168,7 @@ async def _retrying(
     tmp_path: Path,
     run: Callable[[Path], Awaitable[tuple[str, int]]],
     timeout: float,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> DownloadResult:
     """重复跑 run(tmp_path) 直到成功；先写 .part 临时文件，成功后原子改名。"""
     delay = 2.0
@@ -182,6 +184,13 @@ async def _retrying(
             if attempt == MAX_ATTEMPTS:
                 raise err
             logger.warning("下载 %s 失败（%s），%.1fs 后重试", final.name, err, delay)
+            if on_progress is not None:
+                try:
+                    on_progress(ProgressEvent(
+                        stage="download_retry", what=final.name, detail=str(err),
+                        attempt=attempt, attempts=MAX_ATTEMPTS, delay=delay))
+                except Exception:
+                    logger.exception("上报下载进度失败（不影响下载）")
             await asyncio.sleep(delay)
             delay *= 2
         else:
@@ -197,6 +206,8 @@ async def download_media(
     url: str,
     dest_dir: Path,
     filename: str,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> DownloadResult:
     """下载 url 为 dest_dir/filename。"""
     final = dest_dir / filename
@@ -207,7 +218,7 @@ async def download_media(
     tmp_path = final.with_suffix(final.suffix + ".part")
     return await _retrying(final, tmp_path,
                            lambda tmp: _attempt(client, url, tmp),
-                           timeout=ATTEMPT_TIMEOUT)
+                           timeout=ATTEMPT_TIMEOUT, on_progress=on_progress)
 
 
 async def download_hls(
@@ -215,6 +226,8 @@ async def download_hls(
     url: str,
     dest_dir: Path,
     stem: str,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
 ) -> DownloadResult:
     """下载 HLS 播放列表，把全部分片按顺序拼成 dest_dir/<stem>.ts。"""
     final = dest_dir / f"{stem}.ts"
@@ -225,4 +238,4 @@ async def download_hls(
     tmp_path = final.parent / (final.name + ".part")
     return await _retrying(final, tmp_path,
                            lambda tmp: _hls_attempt(client, url, tmp),
-                           timeout=HLS_TIMEOUT)
+                           timeout=HLS_TIMEOUT, on_progress=on_progress)

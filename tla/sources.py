@@ -6,10 +6,13 @@ archiver、bot、backfill 都不用改。
 
 from __future__ import annotations
 
+from typing import Optional
+
 import httpx
 
 from . import bluesky, e621, fxtwitter
 from .models import PostInfo, PostRef
+from .progress import ProgressCallback
 
 _SOURCES = (fxtwitter, bluesky, e621)
 _FETCHERS = {mod.SOURCE: mod.fetch for mod in _SOURCES}
@@ -46,8 +49,13 @@ def extract_one(text: str) -> PostRef | None:
     return fxtwitter.bare_ref(text)
 
 
-async def fetch(client: httpx.AsyncClient, ref: PostRef) -> PostInfo:
-    return await _FETCHERS[ref.source](client, ref)
+async def fetch(
+    client: httpx.AsyncClient,
+    ref: PostRef,
+    *,
+    on_progress: Optional[ProgressCallback] = None,
+) -> PostInfo:
+    return await _FETCHERS[ref.source](client, ref, on_progress=on_progress)
 
 
 __all__ = [
