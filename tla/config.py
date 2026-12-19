@@ -42,6 +42,14 @@ def _resolve_flag(raw: str, default: bool) -> bool:
     raise ValueError(f"无法识别的布尔值: {raw!r}（请用 true / false）")
 
 
+def _resolve_positive_seconds(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    value = float(raw) if raw else default
+    if value <= 0:
+        raise ValueError(f"{name} 必须大于 0，当前为 {value:g}")
+    return value
+
+
 BOT_TOKEN: str = os.environ.get("BOT_TOKEN", "")
 DELAY_SECONDS: float = float(os.environ.get("DELAY_SECONDS", "2"))
 MEDIA_DIR: Path = _resolve(os.environ.get("MEDIA_DIR", "media"))
@@ -67,6 +75,17 @@ INGEST_MAX_BODY: int = int(os.environ.get("INGEST_MAX_BODY", "65536"))
 # 只影响这个接口：人直接发给 bot 的链接一律照常回复（那条路径不经过这里）。
 INGEST_NOTIFY_ALREADY: bool = _resolve_flag(
     os.environ.get("INGEST_NOTIFY_ALREADY", ""), True)
+
+# 轮询看门狗：长时间没有成功的 getUpdates 就强制退出，由外部 supervisor 拉起。
+# 只有 run_polling 会话期间才检查，重启退避与优雅退出不会误杀。
+WATCHDOG_ENABLED: bool = _resolve_flag(
+    os.environ.get("WATCHDOG_ENABLED", ""), True)
+WATCHDOG_CHECK_INTERVAL: float = _resolve_positive_seconds(
+    "WATCHDOG_CHECK_INTERVAL", 30.0)
+WATCHDOG_STALE_SECONDS: float = _resolve_positive_seconds(
+    "WATCHDOG_STALE_SECONDS", 600.0)
+WATCHDOG_STARTUP_GRACE_SECONDS: float = _resolve_positive_seconds(
+    "WATCHDOG_STARTUP_GRACE_SECONDS", 900.0)
 
 
 def _split_users(raw: str) -> tuple[tuple[int, ...], tuple[str, ...]]:

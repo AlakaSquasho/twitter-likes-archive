@@ -39,6 +39,7 @@ from telegram.request import HTTPXRequest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tla import db, ingest, phash  # noqa: E402
+from bot.watchdog import HeartbeatHTTPXRequest, PollWatchdog  # noqa: E402
 from tla.archiver import (  # noqa: E402
     ArchiveResult,
     UnarchiveResult,
@@ -56,6 +57,10 @@ from tla.config import (  # noqa: E402
     INGEST_PORT,
     INGEST_TOKEN,
     PHASH_MAX_DISTANCE,
+    WATCHDOG_CHECK_INTERVAL,
+    WATCHDOG_ENABLED,
+    WATCHDOG_STALE_SECONDS,
+    WATCHDOG_STARTUP_GRACE_SECONDS,
 )
 from tla.http import make_client  # noqa: E402
 from tla.progress import (  # noqa: E402
@@ -776,12 +781,14 @@ def _build_request() -> HTTPXRequest:
     )
 
 
-def _build_get_updates_request() -> HTTPXRequest:
+def _build_get_updates_request(watchdog: PollWatchdog) -> HTTPXRequest:
     """get_updates 是长轮询：单独一套连接池 + 更长的读超时。
 
     与普通请求共用一套池时，挂着的长轮询会占住连接、拖慢回复发送。
+    只有它带看门狗心跳：轮询成功才同时说明事件循环和 Telegram 链路正常。
     """
-    return HTTPXRequest(
+    return HeartbeatHTTPXRequest(
+        on_poll_success=watchdog.record_poll_success,
         connection_pool_size=20,
         connect_timeout=45.0,
         read_timeout=90.0,
@@ -791,13 +798,13 @@ def _build_get_updates_request() -> HTTPXRequest:
     )
 
 
-def _build_application() -> Application:
+def _build_application(watchdog: PollWatchdog) -> Application:
     """构造一个全新的 Application（含 DB 连接与 handler 绑定）。"""
     app = (
         Application.builder()
         .token(BOT_TOKEN)
         .request(_build_request())
-        .get_updates_request(_build_get_updates_request())
+        .get_updates_request(_build_get_updates_request(watchdog))
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
         # 刻意不开 concurrent_updates：PTB 的并发处理器按信号量限流，handler 一旦
@@ -832,20 +839,23 @@ def _build_application() -> Application:
     return app
 
 
-def _run_with_restart() -> int:
+def _run_with_restart(watchdog: PollWatchdog) -> int:
     """跑 polling；异常退出就重建 Application 并退避重试。
 
     run_polling 正常返回 = 收到停止信号后的优雅退出，直接结束；抛异常则说明
     polling 崩了，此时若没有本层包裹，进程会直接结束，而 nohup 起的进程没人
     会拉起来——这正是「bot 静默消失、日志无报错」的成因。
+
+    看门狗只在每轮 run_polling 期间生效：重启退避和退出时没有轮询是正常的。
     """
     restarts = 0
     while True:
-        app = _build_application()
+        app = _build_application(watchdog)
         logger.info("bot 进程启动 pid=%d（python %s）%s", os.getpid(),
                     sys.version.split()[0],
                     f"，第 {restarts} 次重启" if restarts else "")
         try:
+            watchdog.begin_session()
             app.run_polling(allowed_updates=["message"])
             logger.info("polling 已优雅停止，进程退出")
             return 0
@@ -868,6 +878,8 @@ def _run_with_restart() -> int:
             if restarts >= MAX_RESTARTS:
                 logger.error("已达最大重启次数 %d，放弃并退出", MAX_RESTARTS)
                 return 1
+        finally:
+            watchdog.end_session()
         delay = min(BASE_RESTART_DELAY * 2 ** (restarts - 1), MAX_RESTART_DELAY)
         logger.info("%.0fs 后重建 Application 重试…", delay)
         time.sleep(delay)
@@ -893,7 +905,14 @@ def main() -> int:
         return 1
 
     print("启动中…（Telegram 断线会自动重连；Ctrl+C 退出）")
-    return _run_with_restart()
+    watchdog = PollWatchdog(
+        check_interval=WATCHDOG_CHECK_INTERVAL,
+        stale_seconds=WATCHDOG_STALE_SECONDS,
+        startup_grace_seconds=WATCHDOG_STARTUP_GRACE_SECONDS,
+    )
+    if WATCHDOG_ENABLED:
+        watchdog.start()
+    return _run_with_restart(watchdog)
 
 
 if __name__ == "__main__":

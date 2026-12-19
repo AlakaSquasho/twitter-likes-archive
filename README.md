@@ -81,6 +81,47 @@ python -m bot.main
 - `/unarchive <链接>`：`🗑 已移除：<键>（N 个媒体文件）` / `ℹ️ 未找到归档记录`
 - 只发一张图片：`🔍 完全匹配：<链接>` / `🔍 最相似（差异 3/64）：<链接>` / `🔍 未找到匹配的归档记录`
 
+### 看门狗与外部托管
+
+bot 内置轮询看门狗，专门处理「进程还活着、但事件循环或 Telegram 轮询已经卡死」的情况：下层硬超时
+依赖事件循环还能调度，真卡住时不会抛异常，内部重启逻辑也就不会触发。看门狗在独立线程里观察最近
+一次成功的 `getUpdates` 响应——它成功同时说明事件循环和 Telegram 链路都正常。超过阈值仍没有成功
+响应时，直接往 stderr 写一行 `看门狗：…` 并以退出码 1 结束进程。
+
+**看门狗只负责退出，不负责拉起**，必须由外部 supervisor 托管：systemd `Restart=always`、Docker
+`restart: unless-stopped` 或 macOS launchd `KeepAlive`。`nohup python -m bot.main &` 裸跑时进程被
+看门狗杀掉后没有东西会再拉起它；内部的重启逻辑也兜不住这种硬退出。检查只在每轮 `run_polling`
+期间进行，内部异常重启的退避和正常退出不会误触发。
+
+`.env` 可调（默认开启，改完需重启 bot）：
+
+```bash
+WATCHDOG_ENABLED=true
+WATCHDOG_CHECK_INTERVAL=30          # 检查间隔（秒）
+WATCHDOG_STALE_SECONDS=600          # 已有成功轮询后，多久没有新的成功就退出
+WATCHDOG_STARTUP_GRACE_SECONDS=900  # 一轮轮询首次成功前的启动宽限
+```
+
+`WATCHDOG_STALE_SECONDS` 应明显大于长轮询的 90s 读超时，给连续几次网络失败留余地；首次成功前
+（含初始化）用的是启动宽限。看门狗被杀后会跳过关闭流程，归档库事务和下载的原子改名本身按进程
+可能中断设计，重新拉起后正常继续。
+
+macOS 用 launchd 托管时，创建 `logs/`，复制模板 `deploy/com.example.twitter-likes-archive.plist`，
+替换其中的 `{{PYTHON_PATH}}`（建议填 `.venv/bin/python` 的绝对路径）和 `{{REPO_PATH}}` 后安装：
+
+```bash
+mkdir -p logs
+cp deploy/com.example.twitter-likes-archive.plist ~/Library/LaunchAgents/
+# 编辑 ~/Library/LaunchAgents/com.example.twitter-likes-archive.plist 中的占位符
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.twitter-likes-archive.plist
+```
+
+launchd 启动环境极简，`BOT_TOKEN`、`ALLOWED_USERS` 等配置请放在项目根目录的 `.env` 里。停止并卸载：
+
+```bash
+launchctl bootout gui/$(id -u)/com.example.twitter-likes-archive
+```
+
 ## 点赞自动归档（油猴脚本）
 
 在 x.com 上点赞就自动归档该帖子，并在 Telegram 里收到一条回执——**不需要再申请第二个 bot**。
